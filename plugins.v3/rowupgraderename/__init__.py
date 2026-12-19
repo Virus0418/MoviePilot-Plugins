@@ -34,7 +34,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理已到达 115 的文件，复用 MP 目录监控去重，洗版时添加稳定版本尾缀。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"

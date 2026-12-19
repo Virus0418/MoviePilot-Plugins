@@ -37,36 +37,53 @@ class Host:
         return self.storage.get_file_item(storage="u115", path=path)
 
     def children(self, folder):
-        return self.storage.list_files(fileitem=folder, recursion=False) or []
+        items = self.storage.list_files(fileitem=folder, recursion=False)
+        if items is None:
+            raise RuntimeError("listing")
+        return items
 
     def result(self, path, fid):
         row = self.history.get_by_src(path, storage="u115")
         if not row or str((row.src_fileitem or {}).get("fileid")) != fid:
             return None
-        if not row.status:
-            return "failed"
-        return (row.dest_fileitem or {}).get("path") or row.dest or None
+        return row
 
     def pending(self, path):
         return self.storage.transfer_admission_repository.get_task_id_by_identity(
             storage="u115", src_path=path)
 
     def dispatch(self, item):
-        self.dispatcher.handle_file(storage="u115", event_path=Path(item.path),
-                                    file_size=item.size, file_modify_time=item.modify_time,
-                                    fileid=str(item.fileid))
+        return self.dispatcher.handle_file(storage="u115", event_path=Path(item.path),
+                                           file_size=item.size, file_modify_time=item.modify_time,
+                                           fileid=str(item.fileid))
 
 
-def _plan(host, folder_id, selected, upgrade, wash):
+def _folder(host, folder_id, upgrade, wash):
     for root in sorted(host.roots):
         if (root.is_relative_to(wash)) != upgrade:
             continue
         folder = host.lookup(root)
         if (folder and folder.type == "dir" and folder.storage == "u115"
                 and Path(folder.path) == root and str(folder.fileid) == folder_id):
-            break
-    else:
-        return "directory"
+            return folder
+    return None
+
+
+def _moved(host, root, ids):
+    # Only a matching top-level ID can establish identity before the first
+    # listing. Never redispatch a path reconstructed from history.
+    found = {}
+    for row in host.history.list_success_by_src(str(root), storage="u115", recursive=True):
+        fid = str((row.src_fileitem or {}).get("fileid"))
+        path = Path(row.src or "")
+        if (fid in ids and row.status and path.parent == root and path.suffix.lower() in settings.RMT_MEDIAEXT
+                and host.dispatcher.is_transfer_candidate_path(path)):
+            found.setdefault(fid, row)
+    return found
+
+
+def _plan(host, folder, selected, upgrade, wash, known):
+    root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     found = set()
     while pending:
@@ -74,7 +91,10 @@ def _plan(host, folder_id, selected, upgrade, wash):
         if depth > 10 or len(visited) >= 128 or str(parent.fileid) in visited:
             return "scope"
         visited.add(str(parent.fileid))
-        for item in host.children(parent):
+        entries = host.children(parent)
+        if depth and not entries and not any(Path(path).is_relative_to(base) for path, _ in known):
+            return "missing"
+        for item in entries:
             fid = str(item.fileid)
             if not depth and fid not in selected:
                 continue
@@ -96,11 +116,145 @@ def _plan(host, folder_id, selected, upgrade, wash):
                         or not host.dispatcher.is_transfer_candidate_path(path)):
                     return "scope"
                 files.append([str(path), fid])
-    if found != selected or not files:
+    moved = {}
+    missing = selected - found - {fid for _, fid in known}
+    if missing and not known:
+        moved = _moved(host, root, missing)
+        files.extend([row.src, fid] for fid, row in moved.items())
+        if missing - moved.keys():
+            return "missing"
+    if not files and not known:
         return "missing"
-    if len({x[0] for x in files}) != len(files) or len({x[1] for x in files}) != len(files):
+    # The native mover may already have emptied or removed a directory.
+    # Keep its earlier manifest and require individual MP success evidence.
+    if len(set(map(tuple, files))) != len(files):
         return "scope"
-    return files
+    pairs = list(dict.fromkeys(tuple(x) for x in [*known, *files]))
+    if (len(pairs) > 512 or len({x[0] for x in pairs}) != len(pairs)
+            or len({x[1] for x in pairs}) != len(pairs)):
+        return "scope"
+    return pairs, moved
+
+
+def _span(row, dest):
+    """Only unambiguous single-season episode or contiguous range evidence."""
+    label = str(getattr(row, "seasons", None) or "") + str(getattr(row, "episodes", None) or "")
+    pattern = r"(?i)(?<![A-Z0-9])S(\d{1,5})[ ._-]*E(\d{1,5})(?:\s*-\s*E?(\d{1,5}))?(?![A-Z0-9]|\s*-\s*E?\d)"
+    evidence = set()
+    for text in (label, Path(dest).stem):
+        for season, first, last in re.findall(pattern, text):
+            evidence.add((int(season), int(first), int(last or first)))
+    if len(evidence) == 1:
+        season, first, last = evidence.pop()
+        if 0 < first <= last:
+            return [season, first, last]
+    return None
+
+
+def _tables(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT, files TEXT, created INTEGER);
+        CREATE TABLE IF NOT EXISTS sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
+        CREATE INDEX IF NOT EXISTS sent_fid ON sent(fid);
+        CREATE TABLE IF NOT EXISTS progress (
+            id TEXT PRIMARY KEY, position INTEGER, evidence TEXT);
+        CREATE TABLE IF NOT EXISTS deferred (
+            id TEXT, fid TEXT, until INTEGER, PRIMARY KEY(id,fid));
+        CREATE TABLE IF NOT EXISTS failures (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
+        CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY);
+    """)
+
+
+def _save_plan(db, key, request, files, now):
+    # Retain only opaque ticket IDs after the retention period. Late clients
+    # cannot recreate a forgotten job when both queue and history are empty.
+    with db:
+        db.execute("INSERT OR IGNORE INTO retired SELECT id FROM jobs WHERE created<?", (now - 30*86400,))
+        for table in ("jobs", "sent", "progress", "deferred", "failures"):
+            db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM retired)")
+        db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
+
+
+def _dispatch(db, host, plugin, wash, key, path, fid, expires):
+    later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
+    if later and time.time() < later[0]:
+        return
+    current = host.lookup(Path(path))
+    if (not current or current.type != "file" or current.storage != "u115"
+            or str(current.fileid) != fid or current.path != path):
+        return
+    with plugin._lock:
+        if not plugin._bridge or plugin._root != wash or time.time() >= expires:
+            return
+    # Unknown outcomes (crash/exception) retain the claim. An explicit False
+    # from the dispatcher did not admit this call. Recheck identity, queue and
+    # history after MP's path-only 10 second TTL before trying again.
+    with db:
+        inserted = db.execute("""INSERT OR IGNORE INTO sent SELECT ?,?
+                                WHERE NOT EXISTS (SELECT 1 FROM sent WHERE fid=?)""",
+                              (key, fid, fid)).rowcount
+    if inserted and host.dispatch(current) is False:
+        with db:
+            db.execute("DELETE FROM sent WHERE id=? AND fid=?", (key, fid))
+            db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
+
+
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires):
+    row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
+    start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
+    claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
+    deadline = time.monotonic() + 5
+    previous = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
+    failed = previous.copy()
+    for offset in range(len(files)):
+        i = (start + offset) % len(files)
+        path, fid = files[i]
+        if fid in evidence:
+            continue
+        failed.discard(fid)
+        result = moved.get(fid) or host.result(path, fid)
+        if result and result.status:
+            dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
+            if dest and (not upgrade or Path(dest).stem.endswith(version(fid))):
+                evidence[fid] = _span(result, dest)
+            else:
+                failed.add(fid)
+        elif not host.pending(path):
+            if result:
+                failed.add(fid)
+            elif fid not in claimed:
+                # Finish the record we started. Checking the budget between
+                # lookup and admission can skip the same boundary file forever.
+                _dispatch(db, host, plugin, wash, key, path, fid, expires)
+        if time.monotonic() >= deadline:
+            break
+    with db:
+        db.executemany("INSERT OR IGNORE INTO failures VALUES(?,?)", [(key, f) for f in failed - previous])
+        db.executemany("DELETE FROM failures WHERE id=? AND fid=?", [(key, f) for f in previous - failed])
+        db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?)",
+                   (key, (i + 1) % len(files), json.dumps(evidence)))
+    markers = {version(fid)[6:-1]: span for fid, span in evidence.items()} if upgrade else {}
+    segments = {mark: span for mark, span in markers.items() if span}
+    complete, total = len(evidence), len(files)
+    state = "done" if complete == total else "failed" if failed and len(failed) + complete == total else "processing"
+    return {"state": state, "markers": list(markers), "total": total, "completed": complete,
+            **({"segments": segments} if segments else {})}
+
+
+def _check(host, payload, wash):
+    if payload == {"check": True}:
+        return {"state": "ready" if host.roots else "directory", "protocol": 1}
+    folders = payload.get("folders", {})
+    if (payload.get("protocol") != 2 or not isinstance(folders, dict)
+            or not set(folders).issubset({"movie", "series", "upgrade"})):
+        return {"state": "scope"}
+    if not host.roots or any(
+        not isinstance(fid, str) or not _NUMBER.fullmatch(fid)
+        or not _folder(host, fid, kind == "upgrade", wash)
+        for kind, fid in folders.items()
+    ):
+        return {"state": "directory"}
+    return {"state": "ready", "protocol": 2}
 
 
 def handoff(plugin, payload, version):
@@ -112,8 +266,8 @@ def handoff(plugin, payload, version):
         return {"state": "busy"}
     try:
         host = Host()
-        if payload == {"check": True}:
-            return {"state": "ready" if host.roots else "directory", "protocol": 1}
+        if payload.get("check") is True:
+            return _check(host, payload, wash)
         key, folder, ids, upgrade = (payload.get(k) for k in ("key", "folder", "ids", "upgrade"))
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key)
                 or not isinstance(folder, str) or not _NUMBER.fullmatch(folder)
@@ -121,64 +275,44 @@ def handoff(plugin, payload, version):
                 or not all(isinstance(x, str) and _NUMBER.fullmatch(x) for x in ids)
                 or len(set(ids)) != len(ids)):
             return {"state": "scope"}
+        now = int(time.time())
+        mode = payload.get("mode", "legacy")
+        expires = payload.get("expires", now + 3600 if mode == "legacy" else None)
+        if mode not in ("legacy", "submit", "advance") or type(expires) is not int or not now < expires <= now + 3660:
+            return {"state": "uncertain"}
         request = json.dumps([folder, sorted(ids), upgrade, str(wash)])
         with closing(sqlite3.connect(plugin.get_data_path() / "organize.sqlite3", timeout=2)) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT, files TEXT, created INTEGER)")
-            db.execute("CREATE TABLE IF NOT EXISTS sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid))")
-            row = db.execute("SELECT request,files FROM jobs WHERE id=?", (key,)).fetchone()
-            if not row:
-                files = _plan(host, folder, set(ids), upgrade, Path(wash))
-                if isinstance(files, str):
-                    return {"state": files}
-                with db:
-                    db.execute("DELETE FROM jobs WHERE created<?", (int(time.time()) - 30 * 86400,))
-                    db.execute("DELETE FROM sent WHERE id NOT IN (SELECT id FROM jobs)")
-                    db.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?)",
-                               (key, request, json.dumps(files), int(time.time())))
-                row = db.execute("SELECT request,files FROM jobs WHERE id=?", (key,)).fetchone()
-            if row[0] != request:
+            _tables(db)
+            row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
+            if row and row[0] != request:
                 return {"state": "scope"}
-            files = json.loads(row[1])
-            markers, completed, failed = [], 0, 0
-            claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
-            budget = time.monotonic() + 5
-            for path, fid in files:
-                result = host.result(path, fid)
-                if result and result != "failed":
-                    if upgrade:
-                        marker = version(fid)
-                        if not Path(result).stem.endswith(marker):
-                            failed += 1
-                            continue
-                        markers.append(marker[6:-1])
-                    completed += 1
-                    continue
-                if host.pending(path):
-                    continue
-                if result == "failed":
-                    failed += 1
-                    continue
-                if fid in claimed:
-                    continue
-                if time.monotonic() >= budget:
-                    continue
-                # Claim before calling MP. On timeout or crash only read history for that file.
-                current = host.lookup(Path(path))
-                if (not current or current.type != "file" or current.storage != "u115"
-                        or str(current.fileid) != fid or current.path != path
-                        or not any(Path(path).is_relative_to(root) for root in host.roots)):
-                    continue
-                with plugin._lock:
-                    if not plugin._bridge or plugin._root != wash:
-                        return {"state": "disabled"}
-                with db:
-                    inserted = db.execute("INSERT OR IGNORE INTO sent VALUES(?,?)", (key, fid)).rowcount
-                if inserted:
-                    host.dispatch(current)
-            return {"state": "done" if completed == len(files) else "failed" if failed and failed + completed == len(files)
-                    else "processing", "markers": markers, "total": len(files), "completed": completed}
+            if ((not row and mode == "advance") or (row and now >= row[2] + 3600)
+                    or db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
+                return {"state": "uncertain"}
+            root = _folder(host, folder, upgrade, wash)
+            if root is None:
+                return {"state": "directory"}
+            known = json.loads(row[1]) if row else []
+            if any(not Path(path).is_relative_to(root.path) or ".." in Path(path).parts
+                   or Path(path).is_relative_to(wash) != upgrade for path, _ in known):
+                return {"state": "scope"}
+            moved = {}
+            files = known
+            if not row or set(ids) != {fid for _, fid in known}:
+                plan = _plan(host, root, set(ids), upgrade, wash, known)
+                if isinstance(plan, str):
+                    return {"state": plan}
+                files, moved = plan
+                if not row:
+                    _save_plan(db, key, request, files, now)
+                elif len(files) > len(known):
+                    with db:
+                        db.execute("UPDATE jobs SET files=? WHERE id=?", (json.dumps(files), key))
+            result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires)
+            if result["state"] == "done" and len(files) > len(known) and set(ids) != {fid for _, fid in files}:
+                result["state"] = "processing"
+            return result
     except Exception:
-        # Do not leak cloud paths, account material or internal host errors to the caller.
         return {"state": "unavailable"}
     finally:
         _GUARD.release()

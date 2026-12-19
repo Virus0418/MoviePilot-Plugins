@@ -171,3 +171,155 @@ class HandoffTests(TestCase):
         self.storage.list_files.return_value = []
         self.assertEqual(self.send()["state"],"missing")
         self.transfer.assert_not_called()
+
+    def test_exact_directory_preflight(self):
+        check = {"check": True, "protocol": 2, "folders":{"upgrade":"123"}}
+        self.assertEqual(self.plugin.organize(check), {"state":"ready","protocol":2})
+        self.folders.get_download_dirs.return_value[0].download_path="/下载"
+        self.assertEqual(self.plugin.organize(check)["state"],"directory")
+        self.transfer.assert_not_called()
+
+    def test_motion_at_identical_path(self):
+        self.host.dispatch(self.src)
+        self.src = item("/下载/洗版/A.mkv", "202")
+        self.src.size = 2048000000
+        self.storage.list_files.return_value=[self.src]
+        self.send(ids=["202"])
+        self.transfer.assert_called_once()
+        self.dispatcher._cache.clear()
+        self.start_plugin()
+        import time
+        with patch.object(bridge, "time", SimpleNamespace(time=lambda: time.time()+15, monotonic=time.monotonic)):
+            self.send(ids=["202"])
+            self.send(ids=["202"])
+        self.assertEqual([c.kwargs["fileitem"].fileid for c in self.transfer.call_args_list],["12345","202"])
+
+    def test_missing_item_reconciles_exact_history(self):
+        self.storage.list_files.return_value=[]
+        row=SimpleNamespace(status=True,src=self.src.path,src_fileitem={"fileid":"12345"},
+                            dest_fileitem={"path":"/库/X.S01E01-E02"+_version("12345")+".mkv"})
+        self.records.list_success_by_src.return_value=[row]
+        self.assertEqual(self.send()["segments"],{_version("12345")[6:-1]:[1,1,2]})
+        row.src="/下载/洗版其他/A.mkv"
+        self.assertEqual(self.send(key="c"*64)["state"],"missing")
+        self.transfer.assert_not_called()
+
+    def test_late_directory_does_not_truncate_plan(self):
+        folder=item("/下载/洗版/子","222",kind="dir")
+        extra=item("/下载/洗版/子/B.mkv","2222")
+        extra.size=999999
+        children=[]
+        self.storage.list_files.side_effect=lambda fileitem,recursion: [self.src,folder] if fileitem==self.root else children
+        self.storage.get_file_item.side_effect=lambda storage,path:{Path(f.path):f for f in (self.root,self.src,extra,folder)}[Path(path)]
+        self.assertNotEqual(self.send(ids=["12345","222"])["state"],"done")
+        children.append(extra)
+        self.assertEqual(self.send(ids=["12345","222"])["total"],2)
+        self.assertEqual(self.transfer.call_count,2)
+
+    def test_long_queue_makes_progress(self):
+        files=[item("/下载/洗版/%s.mkv"%n,str(1000+n)) for n in range(60)]
+        for f in files:
+            f.size=1000000
+        lookup={f.path:f for f in files+[self.root]}
+        self.storage.list_files.return_value=files
+        self.storage.get_file_item.side_effect=lambda storage,path:lookup.get(str(path))
+        clock=[0.]
+        def advance(*args,**kwargs):
+            clock[0]+=.125
+        self.records.get_by_src.side_effect=advance
+        import time
+        with patch.object(bridge, "time", SimpleNamespace(time=time.time,monotonic=lambda:clock[0])):
+            for _ in range(4):
+                self.dispatcher._cache.clear()
+                self.send(ids=list(f.fileid for f in files))
+        self.assertEqual(self.transfer.call_count,60)
+
+    def test_no_creation_on_poll_or_expiry(self):
+        import time
+        self.assertEqual(self.send(mode="advance",expires=int(time.time())+60)["state"],"uncertain")
+        self.assertEqual(self.send(mode="submit",expires=int(time.time())-1)["state"],"uncertain")
+        self.transfer.assert_not_called()
+        self.send()
+        self.dispatcher._cache.clear()
+        with patch.object(bridge,'time',SimpleNamespace(monotonic=time.monotonic,time=lambda:time.time()+40*86400)):
+            self.in_queue.return_value="other"
+            self.send(key="b"*64)
+            self.in_queue.return_value=None
+            self.assertEqual(self.send()["state"],"uncertain")
+        self.transfer.assert_called_once()
+
+    def test_different_ticket_same_file_and_restarted_plugin(self):
+        self.send()
+        self.start_plugin()
+        self.dispatcher._cache.clear()
+        self.send(key='d'*64)
+        self.transfer.assert_called_once()
+
+    def test_directory_expansion_and_native_cleanup(self):
+        folder=item('/下载/洗版/剧','222',kind='dir')
+        first=item('/下载/洗版/剧/剧.S01E01.mkv','333')
+        second=item('/下载/洗版/剧/剧.S01E02.mkv','444')
+        first.size=second.size=888000000
+        lookup={f.path:f for f in (self.root,folder,first,second)}
+        self.storage.get_file_item.side_effect=lambda storage,path: lookup.get(str(path))
+        entries={self.root.path:[folder], folder.path:[first]}
+        self.storage.list_files.side_effect=lambda fileitem,recursion: entries[fileitem.path]
+        self.assertEqual(self.send(ids=['222'])['total'],1)
+        entries[folder.path].append(second)
+        def row(f):
+            return SimpleNamespace(status=True,src_fileitem={'fileid':f.fileid},
+                                   dest_fileitem={'path':f.path[:-4]+_version(f.fileid)+'.mkv'})
+        history={first.path:row(first)}
+        self.records.get_by_src.side_effect=lambda path,storage: history.get(path)
+        r=self.send(ids=['222'])
+        self.assertEqual((r['state'],r['completed'],r['total']),('processing',1,2))
+        history.clear()
+        history[second.path]=row(second)
+        entries[self.root.path]=[]
+        self.start_plugin()
+        r=self.send(ids=['222'])
+        self.assertEqual((r['state'],r['completed'],r['total']),('done',2,2))
+        self.assertEqual(sorted(r['segments'].values()),[[1,1,1],[1,2,2]])
+        self.assertEqual(self.transfer.call_count,2)
+
+    def test_budget_ends_exactly_at_last_file(self):
+        import time
+        clock = [0.]
+        def slow_read(*args, **kwargs):
+            clock[0] += 5
+        self.records.get_by_src.side_effect = slow_read
+        with patch.object(bridge, "time", SimpleNamespace(time=time.time, monotonic=lambda:clock[0])):
+            self.send()
+            self.send()
+        self.transfer.assert_called_once()
+
+    def test_v110_claim_migrates_without_dispatch(self):
+        import json
+        import sqlite3
+        import time
+        from contextlib import closing
+        with closing(sqlite3.connect(self.plugin.get_data_path()/"organize.sqlite3")) as db:
+            db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, request TEXT, files TEXT, created INTEGER)")
+            db.execute("CREATE TABLE sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid))")
+            with db:
+                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (
+                    self.payload["key"],json.dumps(["123",["12345"],True,"/下载/洗版"]),
+                    json.dumps([[self.src.path,"12345"]]),int(time.time())))
+                db.execute("INSERT INTO sent VALUES(?,?)", (self.payload["key"],"12345"))
+        self.assertEqual(self.send()["state"], "processing")
+        self.records.get_by_src.return_value = SimpleNamespace(
+            src_fileitem={"fileid":"12345"}, status=True,
+            dest_fileitem={"path":"/library/A"+_version("12345")+".mkv"})
+        self.assertEqual(self.send()["state"], "done")
+        self.transfer.assert_not_called()
+
+    def test_evidence_is_stable_when_history_disappears(self):
+        self.records.get_by_src.return_value = SimpleNamespace(
+            src_fileitem={"fileid":self.src.fileid}, status=True,
+            dest_fileitem={"path":"/lib/Show.S02E04"+_version(self.src.fileid)+".mkv"})
+        done = self.send()
+        self.assertEqual(done["state"], "done")
+        self.records.get_by_src.return_value = None
+        self.start_plugin()
+        self.assertEqual(self.send(), done)
+        self.transfer.assert_not_called()
