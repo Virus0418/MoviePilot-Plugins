@@ -31,10 +31,10 @@ def _version(file_id: str | None) -> str | None:
 
 
 class RowUpgradeRename(_PluginBase):
-    plugin_name = "ROW 洗版助手"
-    plugin_desc = "为 115 洗版目录中的视频添加稳定的版本尾缀，避免新旧版本共用同一个 STRM 路径。"
+    plugin_name = "ROW 整理助手"
+    plugin_desc = "联动 ROW 整理已到达 115 的文件，复用 MP 目录监控去重，洗版时添加稳定版本尾缀。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -45,6 +45,7 @@ class RowUpgradeRename(_PluginBase):
         super().__init__()
         self._lock = RLock()
         self._root: PurePosixPath | None = None
+        self._bridge = False
         self._subtitles = False
         self._recent: dict[tuple[PurePosixPath, str, str], tuple[float, str | None]] = {}
 
@@ -57,9 +58,10 @@ class RowUpgradeRename(_PluginBase):
             raw = config.get("source_dir", _DEFAULT_ROOT)
             root = PurePosixPath(raw.strip()) if isinstance(raw, str) else None
             if not root or root.anchor != "/" or len(root.parts) < 2 or ".." in root.parts or "\\" in raw:
-                logger.warning("ROW 洗版助手未启用，请指定 115 内的非根绝对目录。")
+                logger.warning("ROW 整理助手未启用，请指定 115 内的非根绝对目录。")
                 return
             self._root = root
+            self._bridge = config.get("bridge") is True
             self._subtitles = config.get("subtitles", True) is True
 
     def get_state(self) -> bool:
@@ -159,7 +161,11 @@ class RowUpgradeRename(_PluginBase):
         return []
 
     def get_api(self) -> list[dict]:
-        return []
+        return [{"path": "/organize", "endpoint": self.organize, "methods": ["POST"], "auth": "apikey"}]
+
+    def organize(self, payload: dict) -> dict:
+        from .organize import handoff
+        return handoff(self, payload, _version)
 
     def get_form(self) -> tuple[list[dict], dict]:
         return [{"component": "VForm", "content": [
@@ -170,11 +176,13 @@ class RowUpgradeRename(_PluginBase):
                 "persistent-hint": True,
             }},
             {"component": "VSwitch", "props": {"model": "subtitles", "label": "同名字幕跟随视频尾缀"}},
+            {"component": "VSwitch", "props": {"model": "bridge", "label": "允许 ROW 触发 115 整理",
+                "hint": "仅处理 ROW 指定且位于 MP 已配置下载目录中的文件。普通下载沿用原命名。", "persistent-hint": True}},
             {"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal",
                 "text": "请开启 MP 整理重命名并保留文件扩展名。缺少版本标记时会拦截该视频。旧版清理由 MP 的覆盖策略决定。",
             }},
-        ]}], {"enabled": False, "source_dir": _DEFAULT_ROOT, "subtitles": True}
+        ]}], {"enabled": False, "bridge": False, "source_dir": _DEFAULT_ROOT, "subtitles": True}
 
     def get_page(self) -> list[dict]:
         return []
@@ -182,5 +190,6 @@ class RowUpgradeRename(_PluginBase):
     def stop_service(self) -> None:
         with self._lock:
             self._root = None
+            self._bridge = False
             self._subtitles = False
             self._recent.clear()
