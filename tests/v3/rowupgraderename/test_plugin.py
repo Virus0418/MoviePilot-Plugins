@@ -68,6 +68,8 @@ class PluginTests(TestCase):
                 installed = Path(directory) / "rowupgraderename" / "__init__.py"
                 self.assertEqual(installed.with_name("organize.py").read_bytes(),
                                  (entry["path"] / "organize.py").read_bytes())
+                self.assertEqual(installed.with_name("cms_sync.py").read_bytes(),
+                                 (entry["path"] / "cms_sync.py").read_bytes())
                 self.assertEqual(installed.read_bytes(), (entry["path"] / "__init__.py").read_bytes())
 
     def test_same_name_new_id_and_retry(self):

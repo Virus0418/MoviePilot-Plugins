@@ -82,7 +82,7 @@ def _moved(host, root, ids):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     found = set()
@@ -105,6 +105,8 @@ def _plan(host, folder, selected, upgrade, wash, known):
                 return "scope"
             if depth == 0:
                 found.add(fid)
+            if observed is not None and item.type == "file":
+                observed.append((fid, str(path), item.size))
             if item.type == "dir":
                 # MP promotes a BDMV stream to the entire disc directory.
                 # Leave full-disc handling to native monitoring only.
@@ -121,6 +123,8 @@ def _plan(host, folder, selected, upgrade, wash, known):
     if missing and not known:
         moved = _moved(host, root, missing)
         files.extend([row.src, fid] for fid, row in moved.items())
+        if observed is not None:
+            observed.extend((fid, row.src, (row.src_fileitem or {}).get("size")) for fid, row in moved.items())
         if missing - moved.keys():
             return "missing"
     if not files and not known:
@@ -260,6 +264,7 @@ def _check(host, payload, wash):
 def handoff(plugin, payload, version):
     with plugin._lock:
         wash = plugin._root
+        cms = getattr(plugin, "_cms", None) if "batch" in payload else None
         if not wash or not plugin._bridge:
             return {"state": "disabled"}
     if not _GUARD.acquire(blocking=False):
@@ -297,9 +302,10 @@ def handoff(plugin, payload, version):
                    or Path(path).is_relative_to(wash) != upgrade for path, _ in known):
                 return {"state": "scope"}
             moved = {}
+            observed = [] if cms else None
             files = known
             if not row or set(ids) != {fid for _, fid in known}:
-                plan = _plan(host, root, set(ids), upgrade, wash, known)
+                plan = _plan(host, root, set(ids), upgrade, wash, known, observed)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
@@ -308,8 +314,21 @@ def handoff(plugin, payload, version):
                 elif len(files) > len(known):
                     with db:
                         db.execute("UPDATE jobs SET files=? WHERE id=?", (json.dumps(files), key))
+            if cms:
+                from .cms_sync import register, settle
+                sync = register(db, payload, cms, wash, files, observed, not row, expires)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires)
-            if result["state"] == "done" and len(files) > len(known) and set(ids) != {fid for _, fid in files}:
+            if cms:
+                if sync == "waiting" and result["state"] == "done":
+                    sync = settle(db, payload["batch"]["digest"], host, plugin, version)
+                if sync == "incomplete" and result["state"] == "done":
+                    if payload["batch"].get("manifest") or payload["batch"].get("bytes"):
+                        result["state"] = "processing"
+                    else:
+                        sync = "blocked"
+                result["cms"] = sync
+            if (result["state"] == "done" and len(files) > len(known)
+                    and set(ids) != {fid for _, fid in files} and (not cms or sync == "blocked")):
                 result["state"] = "processing"
             return result
     except Exception:

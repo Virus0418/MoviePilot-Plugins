@@ -1,13 +1,14 @@
 """MoviePilot V3 在渲染后区分 115 洗版文件，在实际写入前复核目标。"""
 
 import re
+from collections.abc import Mapping
 from hashlib import blake2s
 from pathlib import PurePosixPath
-from threading import RLock
+from threading import RLock, Timer
 from time import monotonic
 
 from app.schemas.file import FileItem
-from app.schemas.types import ChainEventType
+from app.schemas.types import ChainEventType, EventType
 from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
@@ -32,9 +33,9 @@ def _version(file_id: str | None) -> str | None:
 
 class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
-    plugin_desc = "联动 ROW 整理已到达 115 的文件，复用 MP 目录监控去重，洗版时添加稳定版本尾缀。"
+    plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -46,6 +47,9 @@ class RowUpgradeRename(_PluginBase):
         self._lock = RLock()
         self._root: PurePosixPath | None = None
         self._bridge = False
+        self._cms = None
+        self._events = set()
+        self._timer = None
         self._subtitles = False
         self._recent: dict[tuple[PurePosixPath, str, str], tuple[float, str | None]] = {}
 
@@ -62,6 +66,11 @@ class RowUpgradeRename(_PluginBase):
                 return
             self._root = root
             self._bridge = config.get("bridge") is True
+            if self._bridge:
+                from .cms_sync import configuration
+                self._cms = configuration(config)
+                if config.get("cms_enabled") and not self._cms:
+                    logger.warning("ROW 未启用 CMS 联动，请检查服务地址及令牌。")
             self._subtitles = config.get("subtitles", True) is True
 
     def get_state(self) -> bool:
@@ -156,6 +165,31 @@ class RowUpgradeRename(_PluginBase):
             data.source = self.plugin_name
             data.reason = f"{self.plugin_name} · {reason}"
 
+    @eventmanager.register([EventType.TransferComplete, EventType.SubtitleTransferComplete,
+                            EventType.AudioTransferComplete])
+    def completed(self, event: Event) -> None:
+        data = event.event_data
+        item = data.get("fileitem") if isinstance(data, Mapping) else getattr(data, "fileitem", None)
+        path = item.get("path") if isinstance(item, Mapping) else getattr(item, "path", None)
+        with self._lock:
+            if not self._cms or not path or len(self._events) >= 2048:
+                return
+            self._events.add(str(path))
+            if self._timer is None:
+                self._timer = Timer(0.25, self._wake)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def _wake(self):
+        from .cms_sync import wake
+        with self._lock:
+            paths, self._events, self._timer = self._events, set(), None
+        if paths:
+            try:
+                wake(self, _version, paths)
+            except Exception:
+                logger.warning("ROW 暂未核对本次整理，等待后续进度查询。")
+
     @staticmethod
     def get_command() -> list[dict]:
         return []
@@ -178,11 +212,18 @@ class RowUpgradeRename(_PluginBase):
             {"component": "VSwitch", "props": {"model": "subtitles", "label": "同名字幕跟随视频尾缀"}},
             {"component": "VSwitch", "props": {"model": "bridge", "label": "允许 ROW 触发 115 整理",
                 "hint": "仅处理 ROW 指定且位于 MP 已配置下载目录中的文件。普通下载沿用原命名。", "persistent-hint": True}},
+            {"component": "VSwitch", "props": {"model": "cms_enabled", "label": "整批完成后通知 CMS 增量同步",
+                "hint": "需要新版 ROW 联动。请关闭同一网盘的重复通知插件。", "persistent-hint": True}},
+            {"component": "VTextField", "props": {"model": "cms_url", "label": "CMS 地址",
+                "placeholder": "http://cms:9527"}},
+            {"component": "VTextField", "props": {"model": "cms_token", "label": "CMS API Token",
+                "type": "password", "autocomplete": "new-password"}},
             {"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal",
                 "text": "请开启 MP 整理重命名并保留文件扩展名。缺少版本标记时会拦截该视频。旧版清理由 MP 的覆盖策略决定。",
             }},
-        ]}], {"enabled": False, "bridge": False, "source_dir": _DEFAULT_ROOT, "subtitles": True}
+        ]}], {"enabled": False, "bridge": False, "source_dir": _DEFAULT_ROOT, "subtitles": True,
+               "cms_enabled": False, "cms_url": "", "cms_token": ""}
 
     def get_page(self) -> list[dict]:
         return []
@@ -192,4 +233,9 @@ class RowUpgradeRename(_PluginBase):
             self._root = None
             self._bridge = False
             self._subtitles = False
+            self._cms = None
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            self._events.clear()
             self._recent.clear()
