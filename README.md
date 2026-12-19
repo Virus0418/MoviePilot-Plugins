@@ -1,67 +1,46 @@
-# MoviePilot 第三方插件市场
+# MoviePilot-Plugins
 
-个人维护的 MoviePilot 插件集合，适配 MoviePilot V2 插件系统。
+适用于 MoviePilot V3 的第三方插件仓库。当前收录 **ROW 洗版助手**，支持 MoviePilot 3.2.7 至 4.0 之前的 V3 版本。插件独立运行，无需安装 ROW，也无需提供 CMS、Emby 或 115 的账号凭据。
 
-## 安装方式
+## 安装
 
-1. 在 MoviePilot 的 **设定 → 插件 → 插件市场** 中添加本仓库地址：
+1. 在 MoviePilot 插件市场的仓库管理中添加以下地址。
+
+   ```text
+   https://github.com/Virus0418/MoviePilot-Plugins
    ```
-   https://github.com/4Nest/MoviePilot-Plugins
-   ```
-2. 刷新插件列表后，在市场中搜索并安装所需插件。
 
-## 插件列表
+2. 刷新市场，搜索 **ROW 洗版助手** 并安装。插件默认关闭。
+3. 在插件设置中填写 115 网盘内的洗版**源目录**，默认为 `/下载/洗版`。子目录一并生效，`/下载/洗版2`、其他存储和普通下载目录不受影响。请勿填写媒体库目标目录。
+4. 开启 MP 的整理重命名，模板末尾保留 `{{fileExt}}`。启用插件后，先在独立测试目录选取一个实际文件试整理。只有模板、没有源文件信息的预览不会展示尾缀。
+5. 检查新视频及对应 STRM 都带有相同尾缀，确认可以播放。需要自动淘汰旧版时，在 MP 中为该整理规则选择 **仅保留最新**，用测试文件再做一次替换，确认 CMS 同步后新 STRM 仍可播放。
 
-| 插件 | 版本 | 说明 |
-|------|------|------|
-| [媒体库封面生成](plugins.v2/mediacovergenerator) | v0.9.6 | 为 Emby/Jellyfin 媒体库生成动态/静态封面，支持 8 种风格、自定义字体与标题 |
-| [Bilibili 番剧更新通知](plugins.v2/bilibilinotify) | v1.0 | 监控 Bilibili 番剧更新，新番上线时推送通知 |
+## 工作方式
 
----
+部分同步工具会把视频文件的扩展名换成 `.strm`。如果两个版本输出的文件主名相同，延迟到达的旧版删除事件可能删掉新指针。插件在 MP 模板渲染后，为文件主名添加由 115 文件 ID 生成的固定字母标识。
 
-### 媒体库封面生成 (MediaCoverGenerator)
+| 同一集 | MP 目标文件名示例 |
+| --- | --- |
+| 原版 | `Show - S01E02.mkv` |
+| 第一次洗版 | `Show - S01E02 [ROW.PPGJOEAAHPHPOJ].mkv` |
+| 换源再次洗版 | `Show - S01E02 [ROW.OOGNMGEOENALHA].mkv` |
 
-> **Fork 来源：** 本插件基于 [justzerock/MoviePilot-Plugins](https://github.com/justzerock/MoviePilot-Plugins) 的 MediaCoverGenerator 修改完成，感谢原作者！
+同一源文件反复预览或重试会得到相同标识。插件只修改文件名，保留目录、季集和扩展名。对范围内的视频，实际写入前会检查文件 ID 和目标尾缀。缺少有效 ID、尾缀不正确或准备覆盖同版本目标时，会拦截该次整理并说明原因。重试前请确认已有文件是否完整。
 
-**功能特性：**
-- 支持 Emby / Jellyfin 媒体服务器
-- 4 种静态封面风格 + 4 种动态封面风格（APNG/GIF）
-- 自定义主标题/副标题内容、字体、字号、间距
-- 支持手动指定图片源（与媒体库同名的文件夹）
-- 自动从媒体项获取图片生成九宫格/全屏模糊等效果
-- 支持定时任务自动更新封面
-- 整理完成事件监听，自动更新对应媒体库封面
+**同名字幕跟随视频尾缀** 默认开启。视频先规划时，插件会在内存中保留最多 2,048 条配对线索，有效期 15 分钟。源目录、去掉常见语言标记后的主名和模板输出主名均一致时，字幕沿用视频尾缀，语言标记由 MP 添加。字幕先到、存在多个候选或重启后缺少线索时，沿用 MP 原命名。插件不会回扫或清理旧字幕。
 
-**风格预览：**
+## 使用边界
 
-| 风格 | 类型 | 说明 |
-|------|------|------|
-| 风格 1 | 静态 | 单张大图 + 标题 |
-| 风格 2 | 静态 | 九宫格拼图 |
-| 风格 3 | 静态 | 多图拼接 + 标题 |
-| 风格 4 | 静态 | 全屏模糊渐变 |
-| 风格 1 | 动态 | 卡片翻转动画 |
-| 风格 2 | 动态 | 帷幕切换动画 |
-| 风格 3 | 动态 | 斜向滚动动画 |
-| 风格 4 | 动态 | 全屏模糊渐变动画 |
+- 删除旧视频由 MP 原生覆盖策略负责。请让每部电影使用独立目录，剧集保留正确季集号。MP 可能清理同目录、同季集的其他版本，需要保留多个版本时请勿使用“仅保留最新”。
+- 插件适用于 115 存储的单文件整理，整季包逐集整理也适用。整目录搬运、目录删除和 CMS 自行去掉尾缀的情况不在保护范围内。
+- MP 不会等待 CMS 或 Emby 验证播放后才清理旧视频。切换策略前请留好可恢复的副本。停用插件只影响后续任务，已有文件不会自动改名或恢复。
 
-**依赖：** `pillow>=11.0.0`
+## 开发与验证
 
----
+仓库使用 [MoviePilot 官方 V3 插件规范](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)。安装入口为 [package.v3.json](package.v3.json)，[插件源码](plugins.v3/rowupgraderename/__init__.py) 无额外依赖。
 
-### Bilibili 番剧更新通知 (BilibiliNotify)
+在仓库根目录使用已安装依赖的 MoviePilot V3 源码环境运行测试。下例假定宿主位于相邻的 `MoviePilot` 目录。测试使用临时配置和模拟存储，不连接真实网盘。
 
-**功能特性：**
-- 监控指定 Bilibili 番剧的更新状态
-- 新番更新时通过 MoviePilot 通知渠道推送
-- 支持自定义监控频率（Cron 表达式）
-- 可配置通知类型与过滤规则
-
----
-
-## 开发相关
-
-本项目为个人自用插件集合，部分插件基于开源项目修改或适配。
-
-- [MoviePilot 官方插件开发文档](https://wiki.movie-pilot.org/zh/plugindev)
-- [MoviePilot 主仓库](https://github.com/jxxghp/MoviePilot)
+```sh
+CONFIG_DIR="$(mktemp -d)" PYTHONPATH="../MoviePilot" ../MoviePilot/.venv/bin/python -m unittest discover -s tests/v3/rowupgraderename
+```

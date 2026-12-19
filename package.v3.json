@@ -1,0 +1,15 @@
+{
+  "RowUpgradeRename": {
+    "name": "ROW 洗版助手",
+    "description": "为 115 洗版目录中的视频添加稳定的版本尾缀，避免新旧版本共用同一个 STRM 路径。",
+    "labels": "整理,重命名,115",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "Virus0418",
+    "level": 1,
+    "system_version": ">=3.2.7,<4",
+    "history": {
+      "v1.0.0": "首次发布。按 115 文件 ID 区分版本，支持配套字幕，写入前校验视频尾缀。"
+    }
+  }
+}
