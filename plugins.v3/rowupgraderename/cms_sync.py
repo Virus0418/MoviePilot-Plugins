@@ -118,9 +118,11 @@ def register(db, payload, config, wash, files, observed, new, expires):
     return "waiting" if ready else "incomplete"
 
 
-def _histories(rows, host, version, config, wash):
+def _histories(rows, host, version, config, wash, require_partial=False):
     seen, destinations = set(), set()
     binding = _binding(config, wash)
+    video_success = False
+    video_failure = False
     for key, signature, inventory, request, files in rows:
         if json.loads(signature)[0] != binding:
             return False
@@ -134,10 +136,17 @@ def _histories(rows, host, version, config, wash):
                     set(settings.RMT_SUBEXT) | set(settings.RMT_AUDIOEXT)):
                 continue
             row = host.result(path, fid)
-            if not row or not row.status or host.pending(path):
+            if not row:
                 return False
             recorded_size = (row.src_fileitem or {}).get("size")
             if size and recorded_size and str(size) != str(recorded_size):
+                return False
+            if row.status is False:
+                if not host.finished_failure(path, row):
+                    return False
+                video_failure |= fid in media
+                continue
+            if not row.status or host.pending(path):
                 return False
             dest_item = row.dest_fileitem or {}
             target = dest_item.get("path") or getattr(row, "dest", None)
@@ -147,17 +156,18 @@ def _histories(rows, host, version, config, wash):
                     or (upgrade and fid in media and not Path(target).stem.endswith(version(fid)))):
                 return False
             destinations.add(target)
-    return True
+            video_success |= fid in media
+    return video_success and (not require_partial or video_failure)
 
 
-def settle(db, digest, host, plugin, version):
+def settle(db, digest, host, plugin, version, *, recovery=False):
     previous = db.execute("SELECT outcome FROM cms_delivery WHERE batch=?", (digest,)).fetchone()
     if previous:
         return previous[0]
     now = int(time.time())
-    rows = db.execute("""SELECT p.id,p.binding,p.inventory,j.request,j.files,p.members
+    rows = db.execute("""SELECT p.id,p.binding,p.inventory,j.request,j.files,p.members,p.expires
         FROM cms_parts p JOIN jobs j ON j.id=p.id WHERE p.batch=? AND p.ready=1 AND p.expires>?
-        ORDER BY p.id""", (digest, now)).fetchall()
+        ORDER BY p.id""", (digest, now - (86400 if recovery else 0))).fetchall()
     if (not rows or any(r[5] != len(rows) for r in rows)
             or sha256("".join(r[0] for r in rows).encode()).hexdigest() != digest):
         return "waiting"
@@ -165,7 +175,8 @@ def settle(db, digest, host, plugin, version):
         config, wash = plugin._cms, plugin._root
     if not config or not wash:
         return "blocked"
-    if not _histories([r[:5] for r in rows], host, version, config, wash):
+    if not _histories([r[:5] for r in rows], host, version, config, wash,
+                      require_partial=any(r[6] <= now for r in rows)):
         return "waiting"
     # Persist before I/O. An interrupted call must stay unknown across restarts.
     with plugin._lock:
@@ -202,3 +213,21 @@ def wake(plugin, version, paths):
                 host = Host()
                 for digest, in batches:
                     settle(db, digest, host, plugin, version)
+
+def recover(plugin, version):
+    """Reconcile recent, fully inventoried batches without polling ROW or dispatching files."""
+    from .organize import Host, _GUARD
+    file = plugin.get_data_path() / "organize.sqlite3"
+    if not file.is_file():
+        return
+    with _GUARD, closing(sqlite3.connect(file, timeout=2)) as db:
+        _tables(db)
+        batches = db.execute("""SELECT DISTINCT p.batch FROM cms_parts p
+            WHERE ready=1 AND expires>? AND NOT EXISTS
+            (SELECT 1 FROM cms_delivery d WHERE d.batch=p.batch)""",
+            (int(time.time()) - 86400,)).fetchall()
+    if batches:
+        host = Host()
+        for digest, in batches:
+            with _GUARD, closing(sqlite3.connect(file, timeout=2)) as db:
+                settle(db, digest, host, plugin, version, recovery=True)

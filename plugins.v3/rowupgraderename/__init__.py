@@ -35,7 +35,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -48,6 +48,7 @@ class RowUpgradeRename(_PluginBase):
         self._root: PurePosixPath | None = None
         self._bridge = False
         self._cms = None
+        self._recovery = None
         self._events = set()
         self._timer = None
         self._subtitles = False
@@ -71,7 +72,28 @@ class RowUpgradeRename(_PluginBase):
                 self._cms = configuration(config)
                 if config.get("cms_enabled") and not self._cms:
                     logger.warning("ROW 未启用 CMS 联动，请检查服务地址及令牌。")
+            if self._cms:
+                self._schedule_recovery(0)
             self._subtitles = config.get("subtitles", True) is True
+
+    def _schedule_recovery(self, attempt):
+        timer = Timer((5, 30, 120)[attempt], lambda: self._recover(timer, attempt))
+        timer.daemon = True
+        self._recovery = timer
+        timer.start()
+
+    def _recover(self, timer, attempt):
+        from .cms_sync import recover
+        with self._lock:
+            if self._recovery is not timer or not self._cms:
+                return
+        try:
+            recover(self, _version)
+        except Exception:
+            logger.warning("ROW 未能复核待同步批次。")
+        with self._lock:
+            if self._recovery is timer and self._cms and attempt < 2:
+                self._schedule_recovery(attempt + 1)
 
     def get_state(self) -> bool:
         return self._root is not None
@@ -166,7 +188,8 @@ class RowUpgradeRename(_PluginBase):
             data.reason = f"{self.plugin_name} · {reason}"
 
     @eventmanager.register([EventType.TransferComplete, EventType.SubtitleTransferComplete,
-                            EventType.AudioTransferComplete])
+                            EventType.AudioTransferComplete, EventType.TransferFailed,
+                            EventType.SubtitleTransferFailed, EventType.AudioTransferFailed])
     def completed(self, event: Event) -> None:
         data = event.event_data
         item = data.get("fileitem") if isinstance(data, Mapping) else getattr(data, "fileitem", None)
@@ -234,6 +257,9 @@ class RowUpgradeRename(_PluginBase):
             self._bridge = False
             self._subtitles = False
             self._cms = None
+            if self._recovery:
+                self._recovery.cancel()
+                self._recovery = None
             if self._timer:
                 self._timer.cancel()
                 self._timer = None

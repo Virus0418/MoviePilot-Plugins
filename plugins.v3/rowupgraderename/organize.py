@@ -52,6 +52,24 @@ class Host:
         return self.storage.transfer_admission_repository.get_task_id_by_identity(
             storage="u115", src_path=path)
 
+    def finished_failure(self, path, row):
+        """MP retains failed admissions. Require the same terminal history, never a queued retry."""
+        if row.status is not False:
+            return False
+        task = self.pending(path)
+        if not task:
+            return True
+        if task != getattr(row, "transfer_task_id", None) or not getattr(row, "id", None):
+            return False
+        from app.db.oper.transferpending import TransferPendingOper
+        repository = self.storage.transfer_admission_repository
+        with repository._session_factory() as session:
+            pending = TransferPendingOper(db=session).get_by_task_id(task_id=task)
+            return bool(pending and pending.execution_state == "failed" and not pending.lease_token
+                        and pending.storage == "u115" and pending.src_path == path
+                        and pending.terminal_history_id == row.id and pending.settlement_revision
+                        and pending.settlement_revision == row.transfer_settlement_revision)
+
     def dispatch(self, item):
         return self.dispatcher.handle_file(storage="u115", event_path=Path(item.path),
                                            file_size=item.size, file_modify_time=item.modify_time,
@@ -203,7 +221,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires):
             db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -223,6 +241,8 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
                 evidence[fid] = _span(result, dest)
             else:
                 failed.add(fid)
+        elif cms and result and host.finished_failure(path, result):
+            failed.add(fid)
         elif not host.pending(path):
             if result:
                 failed.add(fid)
@@ -317,11 +337,11 @@ def handoff(plugin, payload, version):
             if cms:
                 from .cms_sync import register, settle
                 sync = register(db, payload, cms, wash, files, observed, not row, expires)
-            result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires)
+            result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, cms=bool(cms))
             if cms:
-                if sync == "waiting" and result["state"] == "done":
+                if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
-                if sync == "incomplete" and result["state"] == "done":
+                if sync == "incomplete" and result["state"] in ("done", "failed"):
                     if payload["batch"].get("manifest") or payload["batch"].get("bytes"):
                         result["state"] = "processing"
                     else:
