@@ -70,6 +70,20 @@ class Host:
                         and pending.terminal_history_id == row.id and pending.settlement_revision
                         and pending.settlement_revision == row.transfer_settlement_revision)
 
+    def active_under(self, directories):
+        """Include admissions which are not yet visible in a directory listing."""
+        if not directories:
+            return False
+        from app.db.models.transferpending import TransferPending
+        from sqlalchemy import select
+        model = TransferPending
+        with self.storage.transfer_admission_repository._session_factory() as session:
+            pending = session.execute(select(model.src_path).where(
+                model.storage == "u115", (model.execution_state != "failed") | model.lease_token.is_not(None)))
+            roots = {Path(directory) for directory in directories}
+            return any(Path(path).suffix.lower() in settings.RMT_MEDIAEXT
+                       and not roots.isdisjoint(Path(path).parents) for path, in pending)
+
     def dispatch(self, item):
         return self.dispatcher.handle_file(storage="u115", event_path=Path(item.path),
                                            file_size=item.size, file_modify_time=item.modify_time,
@@ -87,30 +101,40 @@ def _folder(host, folder_id, upgrade, wash):
     return None
 
 
-def _moved(host, root, ids):
+def _moved(host, root, ids, directories=None):
     # Only a matching top-level ID can establish identity before the first
     # listing. Never redispatch a path reconstructed from history.
     found = {}
     for row in host.history.list_success_by_src(str(root), storage="u115", recursive=True):
-        fid = str((row.src_fileitem or {}).get("fileid"))
+        item = row.src_fileitem or {}
+        fid, parent = str(item.get("fileid")), str(item.get("parent_fileid"))
         path = Path(row.src or "")
-        if (fid in ids and row.status and path.parent == root and path.suffix.lower() in settings.RMT_MEDIAEXT
-                and host.dispatcher.is_transfer_candidate_path(path)):
+        if (not row.status or not _NUMBER.fullmatch(fid) or ".." in path.parts
+                or path.suffix.lower() not in settings.RMT_MEDIAEXT):
+            continue
+        if fid in ids and path.parent == root and host.dispatcher.is_transfer_candidate_path(path):
+            found.setdefault(fid, row)
+        elif directories is not None and parent in ids and path.parent.parent == root:
+            if directories.setdefault(parent, str(path.parent)) != str(path.parent):
+                raise ValueError("conflicting source directory")
             found.setdefault(fid, row)
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     found = set()
+    if receipt:
+        from .receipts import earlier
+        db, directories, since = receipt
     while pending:
         parent, base, depth = pending.pop()
         if depth > 10 or len(visited) >= 128 or str(parent.fileid) in visited:
             return "scope"
         visited.add(str(parent.fileid))
         entries = host.children(parent)
-        if depth and not entries and not any(Path(path).is_relative_to(base) for path, _ in known):
+        if depth and not entries and not receipt and not any(Path(path).is_relative_to(base) for path, _ in known):
             return "missing"
         for item in entries:
             fid = str(item.fileid)
@@ -123,7 +147,10 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None):
                 return "scope"
             if depth == 0:
                 found.add(fid)
-            if observed is not None and item.type == "file":
+            if receipt and not depth and item.type == "dir":
+                if directories.setdefault(fid, str(path)) != str(path):
+                    return "scope"
+            if observed is not None and not receipt and item.type == "file":
                 observed.append((fid, str(path), item.size))
             if item.type == "dir":
                 # MP promotes a BDMV stream to the entire disc directory.
@@ -132,19 +159,37 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None):
                     return "scope"
                 pending.append((item, path, depth + 1))
             elif item.type == "file" and path.suffix.lower() in settings.RMT_MEDIAEXT:
-                if (not item.size or len(files) >= 512 or "BDMV" in (part.upper() for part in path.parts)
-                        or not host.dispatcher.is_transfer_candidate_path(path)):
+                if not host.dispatcher.is_transfer_candidate_path(path):
+                    if receipt:
+                        continue
+                    return "scope"
+                if not item.size or len(files) >= 512 or "BDMV" in (part.upper() for part in path.parts):
                     return "scope"
                 files.append([str(path), fid])
     moved = {}
     missing = selected - found - {fid for _, fid in known}
-    if missing and not known:
-        moved = _moved(host, root, missing)
-        files.extend([row.src, fid] for fid, row in moved.items())
+    if receipt:
+        prior = earlier(db, host, root, selected, directories, since, upgrade, wash, known)
+        for fid, path in prior.items():
+            if [path, fid] not in files and [path, fid] not in known and (result := host.result(path, fid)):
+                moved[fid] = result
+                files.append([path, fid])
+        missing -= directories.keys()
+    if missing and (not known or receipt):
+        direct = _moved(host, root, missing, directories if receipt else None)
+        if receipt:
+            if any(Path(row.src).is_relative_to(wash) != upgrade for row in direct.values()):
+                return "scope"
+            missing -= directories.keys()
+        moved.update(direct)
+        files.extend([row.src, fid] for fid, row in direct.items())
         if observed is not None:
-            observed.extend((fid, row.src, (row.src_fileitem or {}).get("size")) for fid, row in moved.items())
+            observed.extend((fid, row.src, (row.src_fileitem or {}).get("size")) for fid, row in direct.items())
         if missing - moved.keys():
             return "missing"
+    if receipt and any(not any(Path(path).is_relative_to(base) for path, _ in [*files, *known])
+                       for base in directories.values()):
+        return "missing"
     if not files and not known:
         return "missing"
     # The native mover may already have emptied or removed a directory.
@@ -221,7 +266,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires):
             db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -246,7 +291,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
         elif not host.pending(path):
             if result:
                 failed.add(fid)
-            elif fid not in claimed:
+            elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
                 _dispatch(db, host, plugin, wash, key, path, fid, expires)
@@ -303,7 +348,20 @@ def handoff(plugin, payload, version):
         now = int(time.time())
         mode = payload.get("mode", "legacy")
         expires = payload.get("expires", now + 3600 if mode == "legacy" else None)
-        if mode not in ("legacy", "submit", "advance") or type(expires) is not int or not now < expires <= now + 3660:
+        from .receipts import FOLLOW, previous
+        submitted = payload.get("submitted")
+        if submitted is not None and (type(submitted) is not int or not 0 < submitted <= now + 60):
+            return {"state": "scope"}
+        modern = bool(cms and submitted is not None)
+        if modern and "episodes" in payload:
+            episodes = payload["episodes"]
+            if (not isinstance(episodes, list) or len(episodes) > 10000 or type(payload.get("season")) is not int
+                    or not all(type(n) is int and n > 0 for n in episodes)):
+                return {"state": "scope"}
+        readonly = mode == "observe" and modern
+        if (mode not in ("legacy", "submit", "advance") and not readonly
+                or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly else 0)
+                or expires > now + 3660):
             return {"state": "uncertain"}
         request = json.dumps([folder, sorted(ids), upgrade, str(wash)])
         with closing(sqlite3.connect(plugin.get_data_path() / "organize.sqlite3", timeout=2)) as db:
@@ -311,7 +369,7 @@ def handoff(plugin, payload, version):
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
             if row and row[0] != request:
                 return {"state": "scope"}
-            if ((not row and mode == "advance") or (row and now >= row[2] + 3600)
+            if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
                     or db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
                 return {"state": "uncertain"}
             root = _folder(host, folder, upgrade, wash)
@@ -323,9 +381,10 @@ def handoff(plugin, payload, version):
                 return {"state": "scope"}
             moved = {}
             observed = [] if cms else None
+            receipt = (db, previous(db, key), submitted) if modern else None
             files = known
             if not row or set(ids) != {fid for _, fid in known}:
-                plan = _plan(host, root, set(ids), upgrade, wash, known, observed)
+                plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
@@ -336,8 +395,15 @@ def handoff(plugin, payload, version):
                         db.execute("UPDATE jobs SET files=? WHERE id=?", (json.dumps(files), key))
             if cms:
                 from .cms_sync import register, settle
-                sync = register(db, payload, cms, wash, files, observed, not row, expires)
-            result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, cms=bool(cms))
+                if modern:
+                    observed = [(fid, path, None) for path, fid in files]
+                    if row and len(files) > len(known) and isinstance(payload["batch"], dict):
+                        from .receipts import cancel
+                        cancel(plugin, str(payload["batch"].get("digest")))
+                sync = register(db, payload, cms, wash, files, observed, not row, expires,
+                                directories=receipt[1] if modern else None)
+            result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
+                              cms=bool(cms), readonly=readonly)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
@@ -347,6 +413,8 @@ def handoff(plugin, payload, version):
                     else:
                         sync = "blocked"
                 result["cms"] = sync
+                if modern:
+                    result["receipts"] = True
             if (result["state"] == "done" and len(files) > len(known)
                     and set(ids) != {fid for _, fid in files} and (not cms or sync == "blocked")):
                 result["state"] = "processing"

@@ -35,7 +35,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.1"
+    plugin_version = "1.4.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -49,6 +49,7 @@ class RowUpgradeRename(_PluginBase):
         self._bridge = False
         self._cms = None
         self._recovery = None
+        self._quiet = {}
         self._events = set()
         self._timer = None
         self._subtitles = False
@@ -169,6 +170,13 @@ class RowUpgradeRename(_PluginBase):
     def verify_target(self, event: Event) -> None:
         """防止缺少文件 ID、关闭重命名或后续改名时回落到旧路径。"""
         data = event.event_data
+        if self._cms and not data.cancel and data.fileitem:
+            from .receipts import remember
+            try:
+                remember(self, data.fileitem)
+            except Exception:
+                # A missing hint must never interrupt MP's own transfer.
+                logger.warning("ROW 暂未记下整理来源，将按 MP 记录核对。")
         with self._lock:
             source = self._source(data.fileitem)
             if data.cancel or not source or source.suffix.lower() not in settings.RMT_MEDIAEXT:
@@ -197,6 +205,8 @@ class RowUpgradeRename(_PluginBase):
         with self._lock:
             if not self._cms or not path or len(self._events) >= 2048:
                 return
+            from .receipts import activity
+            activity(self, path)
             self._events.add(str(path))
             if self._timer is None:
                 self._timer = Timer(0.25, self._wake)
@@ -263,5 +273,8 @@ class RowUpgradeRename(_PluginBase):
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
+            for timer, _ in self._quiet.values():
+                timer.cancel()
+            self._quiet.clear()
             self._events.clear()
             self._recent.clear()

@@ -11,6 +11,8 @@ from urllib.parse import urlencode, urlsplit
 
 from app.sdk.config import settings
 
+from . import receipts
+
 _HEX = re.compile("[0-9a-f]{64}")
 
 
@@ -43,6 +45,7 @@ def _notify(config):
 
 
 def _tables(db):
+    receipts.tables(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS cms_parts (
             id TEXT PRIMARY KEY, batch TEXT, members INTEGER, binding TEXT,
@@ -77,7 +80,7 @@ def _complete(batch, inventory, files, ids):
     return len(ids) == 1 and type(batch.get("bytes")) is int and size == batch["bytes"]
 
 
-def register(db, payload, config, wash, files, observed, new, expires):
+def register(db, payload, config, wash, files, observed, new, expires, *, directories=None):
     """Remember the union before a move. No late opt-in of pre-existing jobs."""
     _tables(db)
     batch, key = payload["batch"], payload["key"]
@@ -88,13 +91,26 @@ def register(db, payload, config, wash, files, observed, new, expires):
             or type(count) is not int or not 1 <= count <= 512):
         return "blocked"
     binding = _binding(config, wash)
-    signature = json.dumps([binding, batch], sort_keys=True)
+    roster = {"digest": digest, "count": count}
+    signature = json.dumps([binding, roster if directories is not None else batch], sort_keys=True)
     row = db.execute("SELECT binding,inventory,ready FROM cms_parts WHERE id=?", (key,)).fetchone()
-    if (not row and not new) or (row and row[0] != signature):
+    if (not row and not new) or (row and row[2] < 0):
         return "blocked"
-    if row and row[2] < 0:
+    if row and row[0] != signature:
+        # A legacy link may still carry a byte count or a manifest. Never
+        # change its CMS destination or move its ticket to another batch.
+        prior, original = json.loads(row[0])
+        if (directories is None or prior != binding or original["digest"] != digest
+                or original["count"] != count):
+            return "blocked"
+    if directories is not None:
+        if not receipts.bind(db, key, directories, payload):
+            return "blocked"
+        expires += receipts.FOLLOW - 3600
+    elif db.execute("SELECT 1 FROM receipt_scope WHERE id=?", (key,)).fetchone():
         return "blocked"
-    inventory = json.loads(row[1]) if row else {}
+    # The new plan already includes the previously observed videos.
+    inventory = json.loads(row[1]) if row and directories is None else {}
     for fid, path, size in observed:
         if fid in inventory and inventory[fid] != [path, size]:
             with db:
@@ -105,20 +121,22 @@ def register(db, payload, config, wash, files, observed, new, expires):
         with db:
             db.execute("UPDATE cms_parts SET ready=-1 WHERE id=?", (key,))
         return "blocked"
-    ready = _complete(batch, inventory, files, payload["ids"])
-    if row and row[2] == int(ready) and row[1] == json.dumps(inventory):
+    ready = bool(files) if directories is not None else _complete(batch, inventory, files, payload["ids"])
+    if row and row == (signature, json.dumps(inventory), int(ready)):
         return "waiting" if ready else "incomplete"
     with db:
         if new:
             db.execute("DELETE FROM cms_parts WHERE expires < ?", (int(time.time()) - 86400,))
+            db.execute("DELETE FROM receipt_scope WHERE id NOT IN (SELECT id FROM cms_parts) AND id<>?", (key,))
         db.execute("""INSERT INTO cms_parts VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET inventory=excluded.inventory, ready=excluded.ready
+            ON CONFLICT(id) DO UPDATE SET binding=excluded.binding, inventory=excluded.inventory,
+              ready=excluded.ready, expires=excluded.expires
             WHERE cms_parts.ready>=0""",
             (key, digest, count, signature, json.dumps(inventory), int(ready), expires))
     return "waiting" if ready else "incomplete"
 
 
-def _histories(rows, host, version, config, wash, require_partial=False):
+def _histories(rows, host, version, config, wash, scopes, require_partial=False):
     seen, destinations = set(), set()
     binding = _binding(config, wash)
     video_success = False
@@ -128,6 +146,7 @@ def _histories(rows, host, version, config, wash, require_partial=False):
             return False
         _, _, upgrade, _ = json.loads(request)
         media = {fid for _, fid in json.loads(files)}
+        spans = []
         for fid, (path, size) in json.loads(inventory).items():
             if fid in seen or not any(Path(path).is_relative_to(root) for root in host.roots):
                 return False
@@ -141,6 +160,10 @@ def _histories(rows, host, version, config, wash, require_partial=False):
             recorded_size = (row.src_fileitem or {}).get("size")
             if size and recorded_size and str(size) != str(recorded_size):
                 return False
+            if key in scopes:
+                from .organize import _span
+                dest = (getattr(row, "dest_fileitem", None) or {}).get("path") or getattr(row, "dest", None)
+                spans.append(_span(row, dest or path))
             if row.status is False:
                 if not host.finished_failure(path, row):
                     return False
@@ -157,10 +180,12 @@ def _histories(rows, host, version, config, wash, require_partial=False):
                 return False
             destinations.add(target)
             video_success |= fid in media
+        if key in scopes and not receipts.covered(scopes[key][1], spans):
+            return False
     return video_success and (not require_partial or video_failure)
 
 
-def settle(db, digest, host, plugin, version, *, recovery=False):
+def settle(db, digest, host, plugin, version, *, recovery=False, timer=None):
     previous = db.execute("SELECT outcome FROM cms_delivery WHERE batch=?", (digest,)).fetchone()
     if previous:
         return previous[0]
@@ -175,13 +200,39 @@ def settle(db, digest, host, plugin, version, *, recovery=False):
         config, wash = plugin._cms, plugin._root
     if not config or not wash:
         return "blocked"
-    if not _histories([r[:5] for r in rows], host, version, config, wash,
-                      require_partial=any(r[6] <= now for r in rows)):
+    scopes = {key: (json.loads(dirs), selection) for key, dirs, selection in db.execute(
+        "SELECT id,directories,selection FROM receipt_scope WHERE id IN (SELECT id FROM cms_parts WHERE batch=?)",
+        (digest,))}
+    directories = {path for dirs, _ in scopes.values() for path in dirs.values()}
+    active = scopes and (any(r[6] <= now for r in rows) or host.active_under(directories))
+    if active or not _histories(
+            [r[:5] for r in rows], host, version, config, wash, scopes,
+            require_partial=any(r[6] <= now for r in rows)):
+        receipts.cancel(plugin, digest)
+        return "waiting"
+    # A move recorded during the debounce window must first be reconciled by
+    # ROW's next poll. Do not settle an earlier, smaller roster.
+    for r in rows:
+        if r[0] in scopes:
+            dirs, selection = scopes[r[0]]
+            since = json.loads(selection)[2]
+            extra = db.execute("""SELECT 1 FROM source_moves
+                WHERE folder IN (SELECT key FROM json_each(?)) AND observed>=?
+                AND fid NOT IN (SELECT key FROM json_each(?)) LIMIT 1""",
+                (json.dumps(dirs), since, r[2])).fetchone()
+            if extra:
+                receipts.cancel(plugin, digest)
+                return "waiting"
+    if scopes and timer is None:
+        paths = {path for r in rows for path, _ in json.loads(r[4])}
+        receipts.arm(plugin, digest, paths | directories, version)
         return "waiting"
     # Persist before I/O. An interrupted call must stay unknown across restarts.
     with plugin._lock:
         if not plugin._bridge or plugin._cms != config or plugin._root != wash:
             return "blocked"
+        if scopes and plugin._quiet.get(digest, (None,))[0] is not timer:
+            return "waiting"
         with db:
             claimed = db.execute("INSERT OR IGNORE INTO cms_delivery VALUES(?, 'unknown')", (digest,)).rowcount
     if claimed:
