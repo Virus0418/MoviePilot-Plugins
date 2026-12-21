@@ -21,6 +21,36 @@ def _names(meta):
     return {_name(getattr(meta, field, '')) for field in ('name', 'cn_name', 'en_name')} - {''}
 
 
+def accepts_source(parts, media, seasons):
+    """The MP parser supplies the actual file evidence, ROW supplies the only permitted alternate."""
+    numbering = media["numbering"]
+    path = Path("/", *parts)
+    leaf = MetaInfo(title=path.stem)
+    full = MetaInfoPath(path, force_video=True)
+    for meta in (leaf, full):
+        if (getattr(meta, "media_source", None) == MediaSource.TMDB and getattr(meta, "media_id", None)
+                and str(meta.media_id) != media["tmdb_id"]):
+            return False
+        seasons.update(n for n in (meta.begin_season, meta.end_season) if n is not None)
+        if meta.year and numbering["year"] and str(meta.year) != numbering["year"]:
+            return False
+    if len(seasons) > 1 or seasons - {1, numbering["source"]}:
+        return False
+    ids = re.findall(r'(?i)(?<![a-z0-9])tt[0-9]{7,12}(?![0-9])', str(path))
+    if any(i.lower() != numbering["imdb_id"] for i in ids):
+        return False
+    first, last = full.begin_episode, full.end_episode or full.begin_episode
+    episodes = numbering["episodes"]
+    if not first or not first <= last <= episodes[-1] or not set(range(first, last + 1)).issubset(episodes):
+        return False
+    # A local S01 without the independent work's name could be the original series.
+    titles = {_name(t) for t in numbering["titles"]}
+    names = _names(leaf) or _names(full)
+    if names & titles:
+        return True
+    return seasons == {numbering["source"]} and bool(names & {_name(t) for t in numbering["bases"]})
+
+
 class Selection:
     """Use MP's own metadata; a lane name or a large size alone proves nothing."""
 

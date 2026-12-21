@@ -47,8 +47,25 @@ def uninstall(owner):
                 TransferDispatcher.handle_file = fn.__wrapped__
 
 
+def _numbering(value):
+    if not isinstance(value, dict) or set(value) != {"source", "episodes", "year", "imdb_id", "bases", "titles"}:
+        return False
+    episodes = value["episodes"]
+    return bool(type(value["source"]) is int and 2 <= value["source"] <= 99
+                and isinstance(episodes, list) and 1 <= len(episodes) <= 999
+                and all(type(n) is int and 1 <= n <= 999 for n in episodes)
+                and sorted(set(episodes)) == episodes
+                and isinstance(value["year"], str) and re.fullmatch(r"(?:[0-9]{4})?", value["year"])
+                and isinstance(value["imdb_id"], str) and re.fullmatch(r"tt[0-9]{7,12}", value["imdb_id"])
+                and all(isinstance(value[k], list) and 1 <= len(value[k]) <= 2
+                        and all(isinstance(t, str) and t.isprintable() and 2 <= len(t) <= 200 for t in value[k])
+                        for k in ("bases", "titles")))
+
+
 def valid(media):
-    if not isinstance(media, dict) or set(media) != {"tmdb_id", "kind", "season", "lane"}:
+    if not isinstance(media, dict) or set(media) - {"numbering"} != {"tmdb_id", "kind", "season", "lane"}:
+        return False
+    if "numbering" in media and (media["kind"] != "tv" or media["season"] != 1 or not _numbering(media["numbering"])):
         return False
     match = _LANE.fullmatch(media["lane"]) if isinstance(media["lane"], str) else None
     return bool(match and match[1] == media["kind"] and match[2] == media["tmdb_id"]
@@ -81,20 +98,36 @@ def incompatible(item, info, meta):
     kind, mid, season = match.groups()
     if not matches(info, {"kind": kind, "tmdb_id": mid, "season": int(season)}):
         return True
-    observed = getattr(meta, "begin_season", None)
-    return kind == "tv" and observed is not None and observed != int(season)
+    return kind == "tv" and any(getattr(meta, attr, None) not in (None, int(season))
+                                for attr in ("begin_season", "end_season"))
+
+
+def _seasons(parts):
+    for part in parts:
+        labels = re.findall(r"(?i)(?<![a-z0-9])(?:s|season[ ._-]*)([0-9]{1,5})(?=e[0-9]|[^a-z0-9]|$)", part)
+        labels.extend(re.findall(r"第\s*([0-9]{1,5})\s*季", part))
+        yield from map(int, labels)
+
+
+def _parts(path):
+    parts = Path(path).parts
+    start = next((i + 1 for i, part in enumerate(parts) if _LANE.fullmatch(part)), 0)
+    return parts[start:]
 
 
 def conflict(path, media):
-    # An explicit different season must never be rewritten as the requested one.
-    parts = Path(path).parts
-    start = next((i + 1 for i, part in enumerate(parts) if _LANE.fullmatch(part)), len(parts)-1)
-    for part in parts[start:]:
-        seasons = re.findall(r"(?i)(?<![a-z0-9])(?:s|season[ ._-]*)([0-9]{1,5})(?=e[0-9]|[^a-z0-9]|$)", part)
-        seasons.extend(re.findall(r"第\s*([0-9]{1,5})\s*季", part))
-        if any(media["kind"] != "tv" or int(s) != media["season"] for s in seasons):
-            return True
-    return False
+    # A destination and a receipt must always use the library numbering.
+    return any(media["kind"] != "tv" or s != media["season"] for s in _seasons(_parts(path)))
+
+
+def source_conflict(path, media):
+    """Check newly visible source files against the frozen release, never infer a mapping here."""
+    numbering = media.get("numbering")
+    if not numbering:
+        return conflict(path, media)
+    from .admission import accepts_source
+    parts = _parts(path)
+    return not parts or not accepts_source(parts, media, set(_seasons(parts)))
 
 
 def dispatch(item, media):

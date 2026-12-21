@@ -374,7 +374,8 @@ def handoff(plugin, payload, version):
         if modern and "episodes" in payload:
             episodes = payload["episodes"]
             if (not isinstance(episodes, list) or len(episodes) > 10000 or type(payload.get("season")) is not int
-                    or not all(type(n) is int and n > 0 for n in episodes)):
+                    or not all(type(n) is int and n > 0 for n in episodes)
+                    or media and "numbering" in media and not set(episodes).issubset(media["numbering"]["episodes"])):
                 return {"state": "scope"}
         readonly = mode == "observe" and modern
         if (mode not in ("legacy", "submit", "advance") and not readonly
@@ -421,19 +422,21 @@ def handoff(plugin, payload, version):
             observed = [] if cms else None
             receipt = (db, previous(db, key), submitted) if modern else None
             files = known
-            if not detached and (not row or set(ids) != {fid for _, fid in known}):
+            refresh = not detached and (not row or set(ids) != {fid for _, fid in known})
+            if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
                              (db, key, media) if media else None)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
+            if media and any(identity.source_conflict(path, media) for path, _ in files):
+                return {"state": "scope"}
+            if refresh:
                 if not row:
                     _save_plan(db, key, request, files, now)
                 elif len(files) > len(known):
                     with db:
                         db.execute("UPDATE jobs SET files=? WHERE id=?", (json.dumps(files), key))
-            if media and any(identity.conflict(path, media) for path, _ in files):
-                return {"state": "scope"}
             if any((m := identity.lane(path)) and (not media or m[0] != media["lane"]) for path, _ in files):
                 return {"state": "scope"}
             if cms:
