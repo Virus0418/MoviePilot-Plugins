@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Lock
 
 from app.sdk.config import settings
+from . import identity
 
 _GUARD = Lock()
 _NUMBER = re.compile(r"[1-9][0-9]{0,19}")
@@ -242,7 +243,7 @@ def _save_plan(db, key, request, files, now):
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
 
-def _dispatch(db, host, plugin, wash, key, path, fid, expires):
+def _dispatch(db, host, plugin, wash, key, path, fid, expires, media):
     later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
     if later and time.time() < later[0]:
         return
@@ -260,13 +261,13 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires):
         inserted = db.execute("""INSERT OR IGNORE INTO sent SELECT ?,?
                                 WHERE NOT EXISTS (SELECT 1 FROM sent WHERE fid=?)""",
                               (key, fid, fid)).rowcount
-    if inserted and host.dispatch(current) is False:
+    if inserted and (identity.dispatch(current, media) if media else host.dispatch(current)) is False:
         with db:
             db.execute("DELETE FROM sent WHERE id=? AND fid=?", (key, fid))
             db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False, media=None):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -282,7 +283,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
         result = moved.get(fid) or host.result(path, fid)
         if result and result.status:
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
-            if dest and (not upgrade or Path(dest).stem.endswith(version(fid))):
+            if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
                 evidence[fid] = _span(result, dest)
             else:
                 failed.add(fid)
@@ -294,7 +295,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
-                _dispatch(db, host, plugin, wash, key, path, fid, expires)
+                _dispatch(db, host, plugin, wash, key, path, fid, expires, media)
         if time.monotonic() >= deadline:
             break
     with db:
@@ -332,12 +333,21 @@ def handoff(plugin, payload, version):
         cms = getattr(plugin, "_cms", None) if "batch" in payload else None
         if not wash or not plugin._bridge:
             return {"state": "disabled"}
-    if not _GUARD.acquire(blocking=False):
+    if not _GUARD.acquire(timeout=5 if payload.get("mode") == "prepare" else 0):
         return {"state": "busy"}
     try:
         host = Host()
         if payload.get("check") is True:
             return _check(host, payload, wash)
+        media = payload.get("media")
+        if "media" in payload and not identity.valid(media):
+            return {"state": "scope"}
+        if payload.get("mode") == "prepare":
+            if (not media or payload.get("protocol") != 3 or type(payload.get("upgrade")) is not bool
+                    or not isinstance(payload.get("folder"), str) or not _NUMBER.fullmatch(payload["folder"])):
+                return {"state": "scope"}
+            parent = _folder(host, payload["folder"], payload["upgrade"], wash)
+            return identity.prepare(host, parent, media) if parent else {"state": "directory"}
         key, folder, ids, upgrade = (payload.get(k) for k in ("key", "folder", "ids", "upgrade"))
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key)
                 or not isinstance(folder, str) or not _NUMBER.fullmatch(folder)
@@ -363,7 +373,13 @@ def handoff(plugin, payload, version):
                 or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly else 0)
                 or expires > now + 3660):
             return {"state": "uncertain"}
-        request = json.dumps([folder, sorted(ids), upgrade, str(wash)])
+        binding = [folder, sorted(ids), upgrade, str(wash)]
+        if media:
+            if (payload.get("protocol") != 3 or not isinstance(payload.get("parent"), str)
+                    or not _NUMBER.fullmatch(payload["parent"]) or payload.get("season", media["season"]) != media["season"]):
+                return {"state": "scope"}
+            binding.extend([media, payload["parent"]])
+        request = json.dumps(binding, sort_keys=True)
         with closing(sqlite3.connect(plugin.get_data_path() / "organize.sqlite3", timeout=2)) as db:
             _tables(db)
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
@@ -372,18 +388,32 @@ def handoff(plugin, payload, version):
             if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
                     or db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
                 return {"state": "uncertain"}
-            root = _folder(host, folder, upgrade, wash)
-            if root is None:
+            root = _folder(host, payload["parent"] if media else folder, upgrade, wash)
+            detached = False
+            if media and root:
+                path = Path(root.path) / media["lane"]
+                root = host.lookup(path)
+                if root and (root.type != "dir" or root.storage != "u115" or Path(root.path) != path):
+                    return {"state": "scope"}
+                # MP may have cleaned the empty lane, or a later transfer
+                # recreated it. Only reconcile the frozen sources in that case.
+                detached = bool(row and (not root or str(root.fileid) != folder))
+                if detached:
+                    readonly = True
+                elif root and str(root.fileid) != folder:
+                    return {"state": "scope"}
+            if root is None and not detached:
                 return {"state": "directory"}
             known = json.loads(row[1]) if row else []
-            if any(not Path(path).is_relative_to(root.path) or ".." in Path(path).parts
+            base = path if detached else root.path
+            if any(not Path(path).is_relative_to(base) or ".." in Path(path).parts
                    or Path(path).is_relative_to(wash) != upgrade for path, _ in known):
                 return {"state": "scope"}
             moved = {}
             observed = [] if cms else None
             receipt = (db, previous(db, key), submitted) if modern else None
             files = known
-            if not row or set(ids) != {fid for _, fid in known}:
+            if not detached and (not row or set(ids) != {fid for _, fid in known}):
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt)
                 if isinstance(plan, str):
                     return {"state": plan}
@@ -393,6 +423,10 @@ def handoff(plugin, payload, version):
                 elif len(files) > len(known):
                     with db:
                         db.execute("UPDATE jobs SET files=? WHERE id=?", (json.dumps(files), key))
+            if media and any(identity.conflict(path, media) for path, _ in files):
+                return {"state": "scope"}
+            if any((m := identity.lane(path)) and (not media or m[0] != media["lane"]) for path, _ in files):
+                return {"state": "scope"}
             if cms:
                 from .cms_sync import register, settle
                 if modern:
@@ -403,7 +437,7 @@ def handoff(plugin, payload, version):
                 sync = register(db, payload, cms, wash, files, observed, not row, expires,
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
-                              cms=bool(cms), readonly=readonly)
+                              cms=bool(cms), readonly=readonly, media=media)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
@@ -418,6 +452,8 @@ def handoff(plugin, payload, version):
             if (result["state"] == "done" and len(files) > len(known)
                     and set(ids) != {fid for _, fid in files} and (not cms or sync == "blocked")):
                 result["state"] = "processing"
+            if media:
+                result.update(protocol=3, media=media)
             return result
     except Exception:
         return {"state": "unavailable"}

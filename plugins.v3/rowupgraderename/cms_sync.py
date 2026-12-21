@@ -144,7 +144,8 @@ def _histories(rows, host, version, config, wash, scopes, require_partial=False)
     for key, signature, inventory, request, files in rows:
         if json.loads(signature)[0] != binding:
             return False
-        _, _, upgrade, _ = json.loads(request)
+        from .identity import matches
+        _, _, upgrade, _, *bound = json.loads(request)
         media = {fid for _, fid in json.loads(files)}
         spans = []
         for fid, (path, size) in json.loads(inventory).items():
@@ -170,6 +171,8 @@ def _histories(rows, host, version, config, wash, scopes, require_partial=False)
                 video_failure |= fid in media
                 continue
             if not row.status or host.pending(path):
+                return False
+            if bound and fid in media and not matches(row, bound[0]):
                 return False
             dest_item = row.dest_fileitem or {}
             target = dest_item.get("path") or getattr(row, "dest", None)

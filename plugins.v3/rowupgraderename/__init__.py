@@ -35,7 +35,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -69,6 +69,8 @@ class RowUpgradeRename(_PluginBase):
             self._root = root
             self._bridge = config.get("bridge") is True
             if self._bridge:
+                from .identity import install
+                install(self)
                 from .cms_sync import configuration
                 self._cms = configuration(config)
                 if config.get("cms_enabled") and not self._cms:
@@ -170,6 +172,14 @@ class RowUpgradeRename(_PluginBase):
     def verify_target(self, event: Event) -> None:
         """防止缺少文件 ID、关闭重命名或后续改名时回落到旧路径。"""
         data = event.event_data
+        if self._bridge and not data.cancel and data.fileitem:
+            from .identity import incompatible
+            if (PurePosixPath(data.fileitem.path or "").suffix.lower() in settings.RMT_MEDIAEXT
+                    and incompatible(data.fileitem, getattr(data, "mediainfo", None), getattr(data, "meta", None))):
+                data.cancel = True
+                data.source = self.plugin_name
+                data.reason = "实际媒体与 ROW 指定的 TMDB 作品或季不一致，已阻止整理。"
+                return
         if self._cms and not data.cancel and data.fileitem:
             from .receipts import remember
             try:
@@ -263,6 +273,9 @@ class RowUpgradeRename(_PluginBase):
 
     def stop_service(self) -> None:
         with self._lock:
+            if self._bridge:
+                from .identity import uninstall
+                uninstall(self)
             self._root = None
             self._bridge = False
             self._subtitles = False

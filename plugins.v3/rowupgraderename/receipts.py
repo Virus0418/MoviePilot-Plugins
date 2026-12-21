@@ -33,6 +33,11 @@ def remember(plugin, item):
     root = max((p for p in host.roots if p in path.parents), key=lambda p: len(p.parts), default=None)
     if root is None or path.parent == root:
         return
+    from .identity import lane
+    if (marker := lane(path)) and path.relative_to(root).parts[0] == marker[0]:
+        root = root / marker[0]
+        if path.parent == root:
+            return
     top = root / path.relative_to(root).parts[0]
     folder = getattr(item, "parent_fileid", None) if top == path.parent else None
     if not folder:
