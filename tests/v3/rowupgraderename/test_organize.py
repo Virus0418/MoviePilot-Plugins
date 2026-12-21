@@ -36,6 +36,7 @@ class HandoffTests(TestCase):
         replace("app.monitor.Monitor.get_existing_instance",
                 return_value=SimpleNamespace(_dispatcher=self.dispatcher))
         folders = replace("app.application.directory.DirectoryHelper").return_value
+        replace("app.plugins.rowupgraderename.admission.exclusions", return_value=[])
         self.folders = folders
         folders.get_download_dirs.return_value = [
             SimpleNamespace(download_path=self.root.path, storage="u115", library_path="/库")]

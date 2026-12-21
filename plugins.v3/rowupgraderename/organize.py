@@ -122,9 +122,10 @@ def _moved(host, root, ids, directories=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
+    candidates = []
     found = set()
     if receipt:
         from .receipts import earlier
@@ -164,9 +165,15 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     if receipt:
                         continue
                     return "scope"
-                if not item.size or len(files) >= 512 or "BDMV" in (part.upper() for part in path.parts):
+                if not item.size or len(files) + len(candidates) >= 512 or "BDMV" in (part.upper() for part in path.parts):
                     return "scope"
-                files.append([str(path), fid])
+                if admission:
+                    candidates.append(item)
+                else:
+                    files.append([str(path), fid])
+    if admission:
+        from .admission import select
+        files.extend(select(*admission, candidates, known))
     moved = {}
     missing = selected - found - {fid for _, fid in known}
     if receipt:
@@ -222,6 +229,7 @@ def _span(row, dest):
 def _tables(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT, files TEXT, created INTEGER);
+        CREATE TABLE IF NOT EXISTS media_sizes (id TEXT PRIMARY KEY, peak INTEGER);
         CREATE TABLE IF NOT EXISTS sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
         CREATE INDEX IF NOT EXISTS sent_fid ON sent(fid);
         CREATE TABLE IF NOT EXISTS progress (
@@ -238,7 +246,7 @@ def _save_plan(db, key, request, files, now):
     # cannot recreate a forgotten job when both queue and history are empty.
     with db:
         db.execute("INSERT OR IGNORE INTO retired SELECT id FROM jobs WHERE created<?", (now - 30*86400,))
-        for table in ("jobs", "sent", "progress", "deferred", "failures"):
+        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures"):
             db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM retired)")
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
@@ -414,7 +422,8 @@ def handoff(plugin, payload, version):
             receipt = (db, previous(db, key), submitted) if modern else None
             files = known
             if not detached and (not row or set(ids) != {fid for _, fid in known}):
-                plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt)
+                plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
+                             (db, key, media) if media else None)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
