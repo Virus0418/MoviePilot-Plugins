@@ -2,19 +2,16 @@
 from functools import cached_property
 from pathlib import Path
 import re
-import unicodedata
 
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
+from . import movie_identity
+from .movie_identity import name as _name
 
 
 def exclusions():
     from app.application.configuration import get_configured_system_config
     return get_configured_system_config().get(SystemConfigKey.TransferExcludeWords) or []
-
-
-def _name(value):
-    return re.sub(r'[\W_]', '', unicodedata.normalize('NFKC', value or '').casefold())
 
 
 def _names(meta):
@@ -68,14 +65,21 @@ class Selection:
         return MediaChain()
 
     @cached_property
-    def titles(self):
+    def target(self):
         target = self.chain.recognize_media(mtype=self.kind, media_source=MediaSource.TMDB,
                                             media_id=self.media['tmdb_id'])
         if not target or not self.same_work(target):
             # A temporarily unavailable provider must never be a negative decision.
             raise RuntimeError('identity unavailable')
-        names = [getattr(target, field, '') for field in ('title', 'original_title', 'en_title')]
-        return {_name(n) for n in names + list(getattr(target, 'names', None) or [])} - {''}
+        return target
+
+    @cached_property
+    def titles(self):
+        return movie_identity.titles(self.target)
+
+    @cached_property
+    def movie(self):
+        return movie_identity.MovieIdentity(self.target)
 
     def same_work(self, info):
         return (info and info.type == self.kind and
@@ -95,7 +99,7 @@ class Selection:
         small = item.size * 20 < peak
         # Check extras before the episode shortcut. A sample can contain
         # exactly the same title and episode as its main feature.
-        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer)(?:$|[ ._\-])', path.stem)
+        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片)(?:$|[ ._\-])', path.stem)
         if clip and not any(_name(clip[1]) in title for title in self.titles):
             return False
         if self.kind == MediaType.TV:
@@ -105,14 +109,22 @@ class Selection:
                 return False
             if leaf.begin_episode is not None and (not small or not _names(leaf)):
                 return True
-        elif _names(leaf) & self.titles and not small:
-            return True
+        else:
+            names = _names(leaf)
+            if not names or self.movie.conflicts(leaf, names):
+                return False
+            if names & self.movie.titles and not small:
+                return True
         # Only a positive native match can promote an outlier. A tiny video
         # cannot borrow its parent's name, even if the folder is a perfect hit.
         probe = leaf if small else full
         if not _names(probe):
             return False
-        return bool(self.same_work(self.chain.recognize_by_meta(probe, mtype=self.kind)))
+        recognized = self.chain.recognize_by_meta(probe, mtype=self.kind)
+        if self.same_work(recognized):
+            return True
+        return (self.kind == MediaType.MOVIE and not small
+                and self.movie.resolves_omitted_number(leaf, names, recognized))
 
 
 def select(db, key, media, entries, known):

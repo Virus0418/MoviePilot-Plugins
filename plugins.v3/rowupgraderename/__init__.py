@@ -35,7 +35,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
