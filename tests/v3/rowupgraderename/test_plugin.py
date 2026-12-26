@@ -67,6 +67,8 @@ class PluginTests(TestCase):
                 self.assertTrue(ok, reason)
                 installed = Path(directory) / "rowupgraderename" / "__init__.py"
                 self.assertEqual(installed.with_name("admission.py").read_bytes(), (entry["path"] / "admission.py").read_bytes())
+                self.assertEqual(installed.with_name("movie_identity.py").read_bytes(),
+                                 (entry["path"] / "movie_identity.py").read_bytes())
                 self.assertEqual(installed.with_name("identity.py").read_bytes(), (entry["path"] / "identity.py").read_bytes())
                 self.assertEqual(installed.with_name("organize.py").read_bytes(),
                                  (entry["path"] / "organize.py").read_bytes())

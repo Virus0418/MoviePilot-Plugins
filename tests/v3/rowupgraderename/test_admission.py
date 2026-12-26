@@ -96,6 +96,114 @@ class AdmissionTests(TestCase):
         self.c.restart()
         self.finish()
 
+    def sequel(self, title="Spider-Man 2", year="2004", base="Spider-Man", previous="2002"):
+        self.target.title = self.target.original_title = title
+        self.target.year = year
+        self.chain.recognize_by_meta.return_value = NS(
+            type=self.kind, media_id="1", media_source=MediaSource.TMDB,
+            original_title=base, year=previous)
+
+    def test_cached_prequel_and_ads_resume_on_active_retry(self):
+        self.package()
+        self.sequel()
+        self.add("Spider.Man.2004.2160p.UHD.BluRay.x265.10bit.HDR10.Atmos.TrueHD.7.1-NukeHD", 20000)
+        self.add("Spider.Man.2004.广告", 2000, False)
+        self.add("Spider.Man.2004.1080p", 10, False)
+        self.add("Spider.Man.2002", 14000, False)
+        self.add("扫码领福利", 20, False)
+        self.add("Spider.Man.3.2004", 12000, False)
+        self.add("Spider.Man.2004.{tmdb-999}", 15000, False)
+        self.c.restart()
+        self.assertEqual(self.h.send()["total"], 1)
+        self.assertEqual(self.h.send()["total"], 1)
+        self.finish()
+        self.assertEqual(self.h.send()["cms"], "accepted")
+        self.c.notify.assert_called_once()
+
+    def test_other_series_and_multiple_versions_in_wash(self):
+        self.package(upgrade=True)
+        self.sequel("The Equalizer 2", "2018", "The Equalizer", "2014")
+        self.add("The.Equalizer.2018.2160p", 22000)
+        self.add("The.Equalizer.2.2018.1080p", 8000)
+        self.add("The.Equalizer.2014", 16000, False)
+        self.add("The.Equalizer.3.2018", 20000, False)
+        self.add("The.Equalizer.2018.Trailer", 1500, False)
+        self.add("The.Equalizer.2018.sample", 10, False)
+        self.h.send()
+        self.finish()
+
+    def test_same_title_different_year_and_explicit_id_cannot_borrow_target(self):
+        self.package()
+        self.target.year = "2017"
+        self.chain.recognize_by_meta.return_value = self.target
+        self.add("The.Foreigner.2003.1080p", 9000, False)
+        self.add("The.Foreigner.2017.{tmdb-999}", 12000, False)
+        self.add("The.Foreigner.2017", 16000)
+        self.h.send()
+        self.finish()
+
+    def test_ambiguous_series_cannot_override_native_id(self):
+        self.package()
+        self.sequel()
+        self.add("Spider.Man.2004", 14000, False)
+        self.add("Spider.Man.2160p", 14000, False)
+        self.add("Spider.Man.2003", 14000, False)
+        self.target.collection_id = 12
+        other = self.chain.recognize_by_meta.return_value
+        other.collection_id = 13
+        self.assertEqual(self.h.send()["state"], "missing")
+        other.collection_id = 12
+        other.year = "2004"
+        self.assertEqual(self.h.send()["state"], "missing")
+        other.year = "2002"
+        other.original_title = "Another Movie"
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_roman_sequel_and_missing_year_alias(self):
+        self.package()
+        self.sequel("Rocky II", "1979", "Rocky", "1976")
+        self.add("Rocky.1979.1080p", 12000)
+        self.add("Rocky.III.1979", 12000, False)
+        self.add("Rocky.3.1979", 12000, False)
+        self.add("Rocky.2160p", 12000, False)
+        self.add("Rocky.1976", 12000, False)
+        self.h.send()
+        self.finish()
+
+    def test_yearless_alias_and_explicit_edition_are_not_interchangeable(self):
+        self.package()
+        self.sequel()
+        self.target.names = ["Spider-Man"]
+        self.add("Spider.Man.2160p", 13000, False)
+        self.add("Spider.Man.2.2160p", 12000)
+        self.h.send()
+        self.finish()
+
+    def test_first_movie_never_inherits_an_explicit_sequel_from_cache(self):
+        self.package()
+        self.target.year = "2017"
+        self.chain.recognize_by_meta.return_value = self.target
+        self.add("The.Foreigner.2.2017.1080p", 14000, False)
+        self.add("The.Foreigner.II.2017.1080p", 14000, False)
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_observe_after_missing_never_dispatches_a_newly_recognized_film(self):
+        self.package()
+        self.sequel()
+        self.add("Spider.Man.2004.2160p", 12000)
+        self.chain.recognize_by_meta.return_value.year = "2004"
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.chain.recognize_by_meta.return_value.year = "2002"
+        self.c.restart()
+        self.h.payload.update(mode="observe")
+        self.h.send()
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
     def test_wash_preserves_two_discs_and_native_alias(self):
         self.package(upgrade=True)
         self.add("The.Foreigner.2017.CD1",11000)
