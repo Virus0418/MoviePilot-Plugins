@@ -9,13 +9,13 @@ def name(value):
     return re.sub(r'[\W_]', '', unicodedata.normalize('NFKC', value or '').casefold())
 
 
-def _labels(info):
+def labels(info):
     labels = [getattr(info, field, '') for field in ('title', 'original_title', 'en_title')]
     return labels + list(getattr(info, 'names', None) or [])
 
 
 def titles(info):
-    return {name(t) for t in _labels(info)} - {''}
+    return {name(t) for t in labels(info)} - {''}
 
 
 def _year(info):
@@ -48,15 +48,20 @@ class MovieIdentity:
         self.tmdb_id = str(getattr(target, 'tmdb_id', None) or target.media_id)
         self.collection = getattr(target, 'collection_id', None)
         self.titles = titles(target)
-        self.parts = set(_series(_labels(target)))
+        self.parts = set(_series(labels(target)))
         self.bases = {base for base, _ in self.parts}
 
-    def conflicts(self, leaf, names):
-        """Reject contradictory file evidence even if MP inherited a matching folder."""
+    def explicit_conflict(self, leaf):
+        """Only objective leaf evidence may end a receipt observation."""
         if leaf.year and self.year and str(leaf.year) != self.year:
-            return True
+            return "movie_year"
         if (leaf.media_source == MediaSource.TMDB and leaf.media_id
                 and str(leaf.media_id) != self.tmdb_id):
+            return "movie_tmdb"
+        return None
+
+    def conflicts(self, leaf, names):
+        if self.explicit_conflict(leaf):
             return True
         if names & self.bases and not (self.year and str(leaf.year) == self.year):
             return True

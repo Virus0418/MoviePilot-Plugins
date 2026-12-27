@@ -1,4 +1,5 @@
 """Authenticated, idempotent hand-off to MoviePilot's running directory monitor."""
+from hashlib import sha256
 import json
 import re
 import sqlite3
@@ -122,10 +123,11 @@ def _moved(host, root, ids, directories=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, reasons=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     candidates = []
+    identifiers = set()
     found = set()
     if receipt:
         from .receipts import earlier
@@ -147,6 +149,10 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     or path.name != item.name or not _NUMBER.fullmatch(fid)
                     or path.is_relative_to(wash) != upgrade):
                 return "scope"
+            if admission and admission[2]["kind"] == "movie":
+                if fid in identifiers:
+                    return "scope"
+                identifiers.add(fid)
             if depth == 0:
                 found.add(fid)
             if receipt and not depth and item.type == "dir":
@@ -173,7 +179,10 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     files.append([str(path), fid])
     if admission:
         from .admission import select
-        files.extend(select(*admission, candidates, known))
+        # Folders may still be receiving siblings. Only a single, directly
+        # requested file with a stable ID can prove a terminal mismatch.
+        direct = len(selected) == 1 and len(candidates) == 1 and str(candidates[0].fileid) in selected
+        files.extend(select(*admission, candidates, known, reasons=reasons if direct and not known else None))
     moved = {}
     missing = selected - found - {fid for _, fid in known}
     if receipt:
@@ -237,6 +246,7 @@ def _tables(db):
         CREATE TABLE IF NOT EXISTS deferred (
             id TEXT, fid TEXT, until INTEGER, PRIMARY KEY(id,fid));
         CREATE TABLE IF NOT EXISTS failures (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
+        CREATE TABLE IF NOT EXISTS rejected (id TEXT PRIMARY KEY, digest TEXT NOT NULL, reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY);
     """)
 
@@ -391,6 +401,13 @@ def handoff(plugin, payload, version):
         request = json.dumps(binding, sort_keys=True)
         with closing(sqlite3.connect(plugin.get_data_path() / "organize.sqlite3", timeout=2)) as db:
             _tables(db)
+            denial = db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
+            if denial:
+                if denial[0] != sha256(request.encode()).hexdigest():
+                    return {"state": "scope"}
+                if payload.get("explain") is True:
+                    return dict(state="rejected", reason=denial[1], protocol=3, key=key, media=media)
+                return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
             if row and row[0] != request:
                 return {"state": "scope"}
@@ -424,8 +441,16 @@ def handoff(plugin, payload, version):
             files = known
             refresh = not detached and (not row or set(ids) != {fid for _, fid in known})
             if refresh:
+                reasons = []
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
-                             (db, key, media) if media else None)
+                             (db, key, media) if media else None, reasons)
+                if plan == "missing" and not row and reasons and payload.get("explain") is True and not readonly:
+                    # Retire the ticket atomically, including for downgraded readers.
+                    with db:
+                        db.execute("INSERT INTO rejected VALUES(?,?,?)",
+                                   (key, sha256(request.encode()).hexdigest(), reasons[0]))
+                        db.execute("INSERT INTO retired VALUES(?)", (key,))
+                    return dict(state="rejected", reason=reasons[0], protocol=3, key=key, media=media)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
