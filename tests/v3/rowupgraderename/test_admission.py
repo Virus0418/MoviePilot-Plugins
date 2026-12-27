@@ -1,4 +1,5 @@
 """Mixed 115 releases, with MP's real parser, handoff, receipts and CMS settlement."""
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import TestCase, mock
 import test_receipts as fixture
@@ -36,10 +37,10 @@ class AdmissionTests(TestCase):
                           lane=f"ROW-TMDB-{kind}-34307-S{season}-"+"e"*16)
         self.target = NS(type=self.kind,media_id="34307",media_source=MediaSource.TMDB,
                          title="无耻之徒" if series else "英伦对决",
-                         original_title="Shameless" if series else "The Foreigner",names=[])
+                         original_title="Shameless" if series else "The Foreigner",names=[], year=None if series else "2017")
         self.chain.recognize_media.return_value = self.target
         lane=item(c.root.path+"/"+self.media["lane"],"333",kind="dir")
-        self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/The.Foreigner.2017"),"444",kind="dir")
+        self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/Films"),"444",kind="dir")
         c.lookup.update({p.path:p for p in (lane,self.pack)})
         h.storage.list_files.side_effect=lambda fileitem,recursion: [self.pack] if fileitem==lane else self.visible
         h.payload.update(parent=c.root.fileid,folder="333",ids=["444"],media=self.media,protocol=3,
@@ -132,6 +133,37 @@ class AdmissionTests(TestCase):
         self.h.send()
         self.finish()
 
+    def test_only_explicit_direct_movie_conflicts_are_terminal_when_requested(self):
+        self.package()
+        self.target.year = "2017"
+        self.h.dispatcher.all_exts = None
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        movie = item(lane.path + "/The.Foreigner.2012.ISO", "555")
+        movie.size = 66000000000
+        self.c.lookup[movie.path] = movie
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [movie]
+        self.h.payload.update(ids=["555"], mode="submit")
+        self.assertEqual(self.h.send()["state"], "missing")
+        response = self.h.send(explain=True)
+        self.assertEqual(response, dict(state="rejected", reason="movie_year", protocol=3,
+                                        key=self.h.payload["key"], media=self.media))
+        self.assertEqual(self.h.send(explain=True, ids=["556"])["state"], "scope")
+        self.dispatch.assert_not_called()
+
+    def test_direct_tmdb_conflict(self):
+        self.package()
+        self.target.year = "2017"
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        other = item(lane.path + "/The.Foreigner.2017.{tmdb-999}.mkv", "556")
+        other.size = 66000000000
+        self.c.lookup[other.path] = other
+        self.h.payload.update(ids=["556"], mode="submit")
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [other]
+        self.assertEqual(self.h.send(explain=True).get("reason"), "movie_tmdb")
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: []
+        self.assertEqual(self.h.send(explain=True)["state"], "rejected")
+        self.dispatch.assert_not_called()
+
     def test_same_title_different_year_and_explicit_id_cannot_borrow_target(self):
         self.package()
         self.target.year = "2017"
@@ -177,7 +209,8 @@ class AdmissionTests(TestCase):
         self.sequel()
         self.target.names = ["Spider-Man"]
         self.add("Spider.Man.2160p", 13000, False)
-        self.add("Spider.Man.2.2160p", 12000)
+        self.add("Spider.Man.2.2160p", 12000, False)
+        self.add("Spider.Man.2.2004.2160p", 12000)
         self.h.send()
         self.finish()
 
@@ -213,6 +246,16 @@ class AdmissionTests(TestCase):
         self.chain.recognize_by_meta.side_effect=lambda meta,**kw: self.target if "Alternative" in meta.name else None
         self.assertEqual(self.h.send()["total"],3)
         self.finish()
+
+    def test_unmatched_or_excluded_cd_cannot_ride_another_part(self):
+        self.package(upgrade=True)
+        self.patch("app.plugins.rowupgraderename.admission.exclusions").return_value = [r"\.CD1\."]
+        self.add("The.Foreigner.2017.CD1", 11000, False)
+        self.add("The.Foreigner.2017.CD2", 6000, False)
+        self.add("The.Foreigner.2017.2160p.CD2", 6000, False)
+        self.add("The.Foreigner.2017.1080p.CD1", 6000, False)
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.dispatch.assert_not_called()
 
     def test_short_movie_and_configured_exclusion(self):
         self.package()
@@ -284,7 +327,7 @@ class AdmissionTests(TestCase):
     def test_unavailable_recognition_never_commits_half_a_plan(self):
         self.package()
         self.add("The.Foreigner.2017",14000)
-        self.add("Short.Part",30)
+        self.add("Short.Film.2017",30)
         self.chain.recognize_by_meta.side_effect=TimeoutError
         self.assertEqual(self.h.send()["state"],"unavailable")
         self.dispatch.assert_not_called()
@@ -321,3 +364,66 @@ class AdmissionTests(TestCase):
         self.h.send()
         self.h.send()
         self.finish()
+
+    def test_rejection_survives_rename_restart_and_empty_database_restore(self):
+        from contextlib import closing
+        import sqlite3
+        from tempfile import TemporaryDirectory
+
+        self.package()
+        self.target.year = "2017"
+        self.h.dispatcher.all_exts = None
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        self.h.payload.update(ids=["555"], mode="submit")
+
+        def locate(year):
+            video = item(lane.path + "/The.Foreigner." + year + ".ISO", "555")
+            video.size = 66000000000
+            self.c.lookup[video.path] = video
+            self.h.storage.list_files.side_effect = lambda fileitem, recursion: [video]
+            self.h.storage.get_item.return_value = video
+
+        locate("2012")
+        self.assertEqual(self.h.send()["state"], "missing")
+        denied = self.h.send(explain=True)
+        self.assertEqual(denied.get("reason"), "movie_year")
+        locate("2017")
+        self.c.restart()
+        self.assertEqual(self.h.send(explain=True), denied)
+        self.assertEqual(self.h.send()["state"], "missing")
+        with TemporaryDirectory() as empty:
+            target = Path(empty)
+            with closing(sqlite3.connect(self.h.plugin.get_data_path() / "organize.sqlite3")) as source, \
+                    closing(sqlite3.connect(target / "organize.sqlite3")) as restored:
+                source.backup(restored)
+                self.assertEqual(restored.execute("SELECT id FROM retired").fetchall(), [(denied["key"],)])
+            self.c.restart()
+            self.h.plugin.get_data_path = lambda: target
+            self.assertEqual(self.h.send(explain=True), denied)
+            self.assertEqual(self.h.send(explain=True, ids=["557"])["state"], "scope")
+            self.dispatch.assert_not_called()
+
+    def test_missing_file_does_not_retire_ticket(self):
+        self.package()
+        self.target.year = "2017"
+        self.h.payload.update(mode="submit", explain=True)
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.add("The.Foreigner.2017", 14000)
+        self.assertEqual(self.h.send()["state"], "processing")
+        self.dispatch.assert_called_once()
+
+    def test_all_imdb_ids_and_duplicate_source_types_are_checked(self):
+        self.package()
+        self.target.imdb_id = "tt1111111"
+        self.h.dispatcher.all_exts = None
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        video = item(lane.path + "/The.Foreigner.2017.tt1111111.[IMDB:tt2222222].ISO", "555")
+        video.size = 66000000000
+        folder = item(lane.path + "/Extras", "555", kind="dir")
+        self.c.lookup.update({video.path: video, folder.path: folder})
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [video, folder]
+        self.h.payload.update(ids=["555"], mode="submit", explain=True)
+        self.assertEqual(self.h.send()["state"], "scope")
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [video]
+        self.assertEqual(self.h.send().get("reason"), "movie_imdb")
+        self.dispatch.assert_not_called()

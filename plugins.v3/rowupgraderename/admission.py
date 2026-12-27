@@ -6,6 +6,7 @@ import re
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 from . import movie_identity
+from .movie_labels import movie_label
 from .movie_identity import name as _name
 
 
@@ -53,6 +54,7 @@ class Selection:
 
     def __init__(self, media):
         self.media = media
+        self.rejection = None
         self.kind = MediaType.TV if media['kind'] == 'tv' else MediaType.MOVIE
 
     @cached_property
@@ -86,7 +88,7 @@ class Selection:
                 str(getattr(info, 'tmdb_id', '') or
                     (info.media_id if info.media_source == MediaSource.TMDB else '')) == self.media['tmdb_id'])
 
-    def allows(self, item, peak):
+    def allows(self, item, peak, *, paired_label=None):
         from app.chain.transfer.history import TransferHistoryOwner
         path = Path(item.path)
         if (any(m in item.path for m in ('/@Recycle/', '/#recycle/', '/.', '/@eaDir')) or
@@ -110,8 +112,24 @@ class Selection:
             if leaf.begin_episode is not None and (not small or not _names(leaf)):
                 return True
         else:
+            # Parse every component below the dedicated lane. MP metadata may
+            # retain just the first ID and borrow its title from an ancestor.
+            parts = path.parts
+            lane = self.media["lane"]
+            if parts.count(lane) != 1:
+                return False
+            labels = (*parts[parts.index(lane) + 1:-1], paired_label or path.name)
+            for i, label in enumerate(reversed(labels)):
+                issue = movie_label(label, movie_identity.labels(self.target), self.movie.year,
+                                    self.movie.tmdb_id, getattr(self.target, "imdb_id", None), leaf=i == 0)
+                if issue:
+                    if not i and issue != "identity":
+                        self.rejection = issue
+                    return False
             names = _names(leaf)
             if not names or self.movie.conflicts(leaf, names):
+                if names:
+                    self.rejection = self.movie.explicit_conflict(leaf)
                 return False
             if names & self.movie.titles and not small:
                 return True
@@ -127,7 +145,7 @@ class Selection:
                 and self.movie.resolves_omitted_number(leaf, names, recognized))
 
 
-def select(db, key, media, entries, known):
+def select(db, key, media, entries, known, *, reasons=None):
     """Retain the size reference even after MP has moved the largest part."""
     if not entries:
         return []
@@ -135,10 +153,29 @@ def select(db, key, media, entries, known):
     peak = max([row[0] if row else 0] + [item.size for item in entries])
     selection = Selection(media)
     accepted = []
+    cds = {}
     for item in entries:
         pair = [item.path, str(item.fileid)]
-        if pair in known or selection.allows(item, peak):
+        if pair in known:
             accepted.append(pair)
+            continue
+        # Keep the existing two-CD package only when both siblings pass all
+        # native checks. A direct file or an unmatched part cannot opt in.
+        if media["kind"] == "movie" and len(entries) > 1:
+            cd = re.fullmatch(r"(.+)[ ._-]cd(\d+)(\.[^./]+)", item.path, re.I)
+            if cd:
+                cds.setdefault((cd[1], cd[3]), []).append((cd[2], item))
+                continue
+        if selection.allows(item, peak):
+            accepted.append(pair)
+    for (stem, suffix), group in cds.items():
+        if sorted(number for number, _ in group) != ["1", "2"]:
+            continue
+        label = Path(stem).name + suffix
+        if all(selection.allows(item, peak, paired_label=label) for _, item in group):
+            accepted.extend([item.path, str(item.fileid)] for _, item in group)
+    if not accepted and len(entries) == 1 and reasons is not None and selection.rejection:
+        reasons.append(selection.rejection)
     if accepted and (not row or peak > row[0]):
         with db:
             db.execute('INSERT OR REPLACE INTO media_sizes VALUES (?,?)', (key, peak))
