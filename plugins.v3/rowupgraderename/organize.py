@@ -614,7 +614,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
                              (db, key, media) if media else None, journal.selection)
                 if isinstance(plan, str):
-                    if plan == "history_mismatch":
+                    if plan == "history_mismatch" or (readonly and confirmation and plan == "missing"):
                         return _mismatch()
                     return {"state": plan}
                 files, moved = plan
@@ -641,18 +641,12 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     target = identity.legacy_movie_target(media, files)
                     if target is False:
                         return {"state": "scope"}
+            has_evidence = any(history or queued for history, queued in observed_status.values())
             if movie and not row and "movie_files" in payload:
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
-                if moved:
-                    if payload["movie_files"] == []:
-                        return dict(state="sources", key=key, protocol=3, media=media,
-                                    movie_files=sources, history_only=True)
-                    if payload["movie_files"] != sources:
-                        return _mismatch()
-                    readonly = True
-                elif checking:
+                if checking and not moved:
                     fid = files[0][1]
                     journal.blocked = _retry_block(db, key, fid, *observed_status[fid]) if len(files) == 1 else "no_clearance"
                     if journal.blocked:
@@ -660,16 +654,26 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     elif readonly:
                         return dict(state="sources", key=key, protocol=3, media=media,
                                     movie_files=sources, retryable=True)
-                if payload["movie_files"] == [] and not readonly:
+                # History and queue entries prove MP activity, not ROW's approval
+                # of a visible leaf. Confirm it just like an already moved file.
+                if moved or (readonly and has_evidence):
+                    if moved:
+                        journal.blocked = "prior_history"
+                    if payload["movie_files"] == []:
+                        return dict(state="sources", key=key, protocol=3, media=media,
+                                    movie_files=sources, history_only=True)
+                    if payload["movie_files"] != sources:
+                        return _mismatch()
+                    readonly = True
+                elif payload["movie_files"] == [] and not readonly:
                     return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
-                if (retry or not readonly or payload["movie_files"]) and payload["movie_files"] != sources:
+                elif (retry or not readonly or payload["movie_files"]) and payload["movie_files"] != sources:
                     return {"state": "scope"}
-            if readonly and observed_status and not any(result or queued for result, queued in observed_status.values()):
+            if readonly and observed_status and not has_evidence:
                 # A read-only poll cannot create a dispatchable plan.
+                if confirmation:
+                    return _mismatch()
                 return {"state": "missing", "dispatch": "unknown" if checking else "not_sent"}
-            if checking and moved:
-                journal.blocked = "prior_history"
-                readonly = True
             if refresh:
                 if not row:
                     _save_plan(db, key, request, files, now)

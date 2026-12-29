@@ -218,6 +218,57 @@ class AdmissionTests(TestCase):
         self.dispatch.assert_not_called()
         self.c.notify.assert_called_once()
 
+    def test_visible_history_waits_for_row_before_freezing_or_notifying(self):
+        files = self.retry_fixture()
+        self.c.succeed(self.real)
+        for _ in range(2):
+            offer = self.h.send()
+            self.assertEqual((offer["state"], offer["movie_files"], offer["history_only"]),
+                             ("sources", files, True))
+            self.assertNotIn("retryable", offer)
+            self.assertFalse(self.h.plugin._quiet)
+            self.c.restart()
+        self.h.payload.pop("retry_since")
+        for stale in ([["999", files[0][1]]], [[files[0][0], "Films/Other.mkv"]]):
+            self.assertEqual(self.h.send(movie_files=stale)["reason"], "history_mismatch")
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertFalse(db.execute("SELECT files FROM jobs").fetchall())
+        self.c.notify.assert_not_called()
+        self.assertEqual(self.h.send(movie_files=files)["state"], "done")
+        self.f.expire()
+        self.c.restart()
+        self.assertEqual(self.h.send()["cms"], "accepted")
+        self.c.notify.assert_called_once()
+        self.dispatch.assert_not_called()
+        self.chain.recognize_media.assert_not_called()
+        self.chain.recognize_by_meta.assert_not_called()
+
+    def test_queue_needs_the_same_confirmed_leaf_and_live_evidence(self):
+        files = self.retry_fixture()
+        video, = self.real
+        self.queued.add(video.path)
+        offer = self.h.send()
+        self.assertTrue(offer["history_only"])
+        self.assertNotIn("retryable", offer)
+        self.h.payload.pop("retry_since")
+        self.queued.clear()
+        self.assertEqual(self.h.send(movie_files=files)["state"], "uncertain")
+        self.assertEqual(self.h.send()["dispatch"], "not_sent")
+        self.queued.add(video.path)
+        self.assertTrue(self.h.send()["history_only"])
+        extra = self.add("Other", 10000, False)
+        self.assertEqual(self.h.send(movie_files=files)["state"], "uncertain")
+        self.visible.remove(extra)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertFalse(db.execute("SELECT files FROM jobs").fetchall())
+        self.assertEqual(self.h.send(movie_files=files)["dispatch"], "pending")
+        self.assertFalse(self.h.plugin._quiet)
+        self.c.succeed(self.real)
+        self.assertEqual(self.h.send()["state"], "done")
+        self.f.expire()
+        self.c.notify.assert_called_once()
+        self.dispatch.assert_not_called()
+
     def test_legacy_submit_checks_explicit_tags_by_bound_id_only(self):
         self.package()
         self.target.imdb_id = "tt1234567"
