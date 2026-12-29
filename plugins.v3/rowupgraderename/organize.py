@@ -10,6 +10,7 @@ from threading import Lock
 
 from app.sdk.config import settings
 from . import identity
+from .journal import Journal
 
 _GUARD = Lock()
 _NUMBER = re.compile(r"[1-9][0-9]{0,19}")
@@ -123,10 +124,11 @@ def _moved(host, root, ids, directories=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     candidates = []
+    count = 0
     identifiers = set()
     found = set()
     if receipt:
@@ -160,6 +162,8 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
             if receipt and not depth and item.type == "dir":
                 if directories.setdefault(fid, str(path)) != str(path):
                     return "scope"
+            if item.type == "file":
+                count += 1
             if observed is not None and not receipt and item.type == "file":
                 observed.append((fid, str(path), item.size))
             if item.type == "dir":
@@ -181,7 +185,9 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     files.append([str(path), fid])
     if admission:
         from .admission import select
-        files.extend(select(*admission, candidates, known))
+        if stats is not None:
+            stats.update(candidates=count, excluded=count, selected=0)
+        files.extend(select(*admission, candidates, known, stats=stats))
     moved = {}
     missing = selected - found - {fid for _, fid in known}
     if receipt:
@@ -266,7 +272,7 @@ def _save_plan(db, key, request, files, now):
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
 
-def _retry_clear(db, host, key, path, fid):
+def _retry_block(db, host, key, path, fid):
     """A missing plan is meaningful only alongside an intact ledger and MP reads."""
     if db.execute("""SELECT 1 FROM sent WHERE id=? OR fid=?
                      UNION ALL SELECT 1 FROM deferred WHERE id=? OR fid=?
@@ -277,11 +283,15 @@ def _retry_clear(db, host, key, path, fid):
                      UNION ALL SELECT 1 FROM receipt_scope WHERE id=?
                      UNION ALL SELECT 1 FROM source_moves WHERE fid=? LIMIT 1""",
                   (key, fid, key, fid, key, fid, key, key, fid, key, key, fid)).fetchone():
-        return False
-    return not host.history.get_by_src(path, storage="u115") and not host.pending(path)
+        return "prior_claim"
+    if host.history.get_by_src(path, storage="u115"):
+        return "prior_history"
+    if host.pending(path):
+        return "in_queue"
+    return None
 
 
-def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry=False):
+def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal):
     later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
     if later and time.time() < later[0]:
         return
@@ -292,8 +302,6 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry=Fals
     with plugin._lock:
         if not plugin._bridge or plugin._root != wash or time.time() >= expires:
             return
-    if retry and (host.history.get_by_src(path, storage="u115") or host.pending(path)):
-        return
     # Unknown outcomes (crash/exception) retain the claim. An explicit False
     # from the dispatcher did not admit this call. Recheck identity, queue and
     # history after MP's path-only 10 second TTL before trying again.
@@ -309,6 +317,8 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry=Fals
         return
     outcome = "unknown"
     try:
+        journal.called += 1
+        journal.started = int(time.time())
         ok = identity.dispatch(current, media) if media else host.dispatch(current)
         # MP can also return True after skipping a duplicate. Only the
         # admission repository can confirm that this source entered the queue.
@@ -325,7 +335,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry=Fals
                 db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False, media=None, retry=False):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, cms=False, readonly=False, media=None, retry=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -344,6 +354,8 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
             if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
                 evidence[fid] = _span(result, dest)
+                if media:
+                    journal.matched(result)
             else:
                 failed.add(fid)
         elif cms and result and host.finished_failure(path, result):
@@ -356,7 +368,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
-                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry)
+                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal)
         if time.monotonic() >= deadline:
             break
     with db:
@@ -405,6 +417,19 @@ def handoff(plugin, payload, version):
             return {"state": "disabled"}
     if not _GUARD.acquire(timeout=5 if payload.get("mode") == "prepare" else 0):
         return {"state": "busy"}
+    try:
+        journal = Journal()
+        reply = _handoff(plugin, payload, version, wash, cms, journal)
+        try:
+            journal.finish(payload, reply)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            pass  # Diagnostic failures cannot alter MP's actual outcome.
+        return reply
+    finally:
+        _GUARD.release()
+
+
+def _handoff(plugin, payload, version, wash, cms, journal):
     try:
         host = Host()
         if payload.get("check") is True:
@@ -474,6 +499,11 @@ def handoff(plugin, payload, version):
                         "receipt_scope", "source_moves", "media_sizes"} <= tables:
                     return {"state": "uncertain"}
             _tables(db)
+            if media:
+                try:
+                    journal.start(db, database, payload, mode, expires)
+                except (sqlite3.Error, OSError):
+                    pass
             denial = db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
             if denial:
                 if denial[0] != sha256(request.encode()).hexdigest():
@@ -482,7 +512,8 @@ def handoff(plugin, payload, version):
                     return dict(state="rejected", reason=denial[1], protocol=3, key=key, media=media)
                 return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
-            if retry and row:
+            if checking and row:
+                journal.blocked = "previous_plan"
                 readonly = True
             if row and row[0] != request:
                 return {"state": "scope"}
@@ -514,25 +545,28 @@ def handoff(plugin, payload, version):
             observed = [] if cms else None
             receipt = (db, previous(db, key), submitted) if modern else None
             files = known
-            refresh = not detached and (not row or set(ids) != {fid for _, fid in known})
+            movie = media and media["kind"] == "movie"
+            # A frozen movie plan never grows. Follow its exact sources only.
+            refresh = not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
             if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
-                             (db, key, media) if media else None)
+                             (db, key, media) if media else None, journal.selection)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
-            if media and any(identity.source_conflict(path, media) for path, _ in files):
+            if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):
                 return {"state": "scope"}
             if media and media["kind"] == "movie" and not row and not moved and "movie_files" in payload:
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
-                if checking and len(files) == 1 and _retry_clear(db, host, key, *files[0]):
-                    if readonly:
+                if checking:
+                    journal.blocked = _retry_block(db, host, key, *files[0]) if len(files) == 1 else "no_clearance"
+                    if journal.blocked:
+                        readonly = True
+                    elif readonly:
                         return dict(state="sources", key=key, protocol=3, media=media,
                                     movie_files=sources, retryable=True)
-                elif retry:
-                    readonly = True
                 if payload["movie_files"] == [] and not readonly:
                     return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
                 if (retry or not readonly) and payload["movie_files"] != sources:
@@ -541,7 +575,8 @@ def handoff(plugin, payload, version):
                     and not any(host.result(p, fid) or host.pending(p) for p, fid in files)):
                 # A read-only poll cannot create a dispatchable plan.
                 return {"state": "missing", "dispatch": "unknown" if checking else "not_sent"}
-            if retry and moved:
+            if checking and moved:
+                journal.blocked = "prior_history"
                 readonly = True
             if refresh:
                 if not row:
@@ -561,7 +596,7 @@ def handoff(plugin, payload, version):
                 sync = register(db, payload, cms, wash, files, observed, not row, expires,
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
-                              cms=bool(cms), readonly=readonly, media=media, retry=retry)
+                              journal=journal, cms=bool(cms), readonly=readonly, media=media, retry=retry)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
@@ -581,5 +616,3 @@ def handoff(plugin, payload, version):
             return result
     except Exception:
         return {"state": "unavailable"}
-    finally:
-        _GUARD.release()

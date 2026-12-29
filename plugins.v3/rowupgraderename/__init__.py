@@ -244,6 +244,10 @@ class RowUpgradeRename(_PluginBase):
         from .organize import handoff
         return handoff(self, payload, _version)
 
+    def records(self, trace_id=None):
+        from .journal import records
+        return records(self, trace_id)
+
     def get_form(self) -> tuple[list[dict], dict]:
         return [{"component": "VForm", "content": [
             {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}},

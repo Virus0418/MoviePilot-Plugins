@@ -84,10 +84,11 @@ class Selection:
                     (info.media_id if info.media_source == MediaSource.TMDB else '')) == self.media['tmdb_id'])
 
     def allows(self, item, peak, *, paired_label=None):
-        from app.chain.transfer.history import TransferHistoryOwner
+        # The MP helper prints the complete source path on a match. Apply its
+        # case-insensitive exclusion expressions quietly at this boundary.
         path = Path(item.path)
         if (any(m in item.path for m in ('/@Recycle/', '/#recycle/', '/.', '/@eaDir')) or
-                TransferHistoryOwner._is_blocked_by_exclude_words(item.path, self.words)):
+                any(word and re.search(word, item.path, re.I) for word in self.words)):
             return False
         if self.kind == MediaType.MOVIE:
             return main_video(path, self.media["lane"], paired_label)
@@ -116,7 +117,7 @@ class Selection:
         return self.same_work(recognized)
 
 
-def select(db, key, media, entries, known):
+def select(db, key, media, entries, known, *, stats=None):
     """Retain the size reference even after MP has moved the largest part."""
     movie = media["kind"] == "movie"
     # Never promote a leftover or a late sibling once the feature has been bound.
@@ -150,6 +151,10 @@ def select(db, key, media, entries, known):
         if all(selection.allows(item, peak, paired_label=label) for _, item in group):
             features += 1
             accepted.extend([item.path, str(item.fileid)] for _, item in group)
+    if stats is not None:
+        stats.update(excluded=stats["candidates"] - len(accepted), selected=len(accepted))
+        if movie and features > 1:
+            stats.update(ambiguous=True, selected=0)
     if movie and features > 1:
         return []
     if not movie and accepted and (not row or peak > row[0]):
