@@ -5,8 +5,7 @@ import re
 
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
-from . import movie_identity
-from .movie_labels import main_video
+from . import movie_identity, movie_labels
 from .movie_identity import name as _name
 
 
@@ -50,7 +49,7 @@ def accepts_source(parts, media, seasons):
 
 
 class Selection:
-    """Filter movie files locally. Only episode admission uses MP metadata."""
+    """Only episode admission may recognize a work."""
 
     def __init__(self, media):
         self.media = media
@@ -83,15 +82,16 @@ class Selection:
                 str(getattr(info, 'tmdb_id', '') or
                     (info.media_id if info.media_source == MediaSource.TMDB else '')) == self.media['tmdb_id'])
 
-    def allows(self, item, peak, *, paired_label=None):
+    def permitted(self, item):
         # The MP helper prints the complete source path on a match. Apply its
         # case-insensitive exclusion expressions quietly at this boundary.
-        path = Path(item.path)
-        if (any(m in item.path for m in ('/@Recycle/', '/#recycle/', '/.', '/@eaDir')) or
-                any(word and re.search(word, item.path, re.I) for word in self.words)):
+        return not (any(m in item.path for m in ('/@Recycle/', '/#recycle/', '/.', '/@eaDir')) or
+                    any(word and re.search(word, item.path, re.I) for word in self.words))
+
+    def allows(self, item, peak):
+        if not self.permitted(item):
             return False
-        if self.kind == MediaType.MOVIE:
-            return main_video(path, self.media["lane"], paired_label)
+        path = Path(item.path)
         # A path parser can inherit the movie's title from its parent even for a
         # tiny unrelated clip. Keep the file's own evidence separate.
         leaf = MetaInfo(title=path.stem)
@@ -117,47 +117,82 @@ class Selection:
         return self.same_work(recognized)
 
 
+# A conservative scale estimate for ordinary features (40 min at 0.5 Mbit/s).
+# It cannot establish duration or distinguish two encodes.
+_FEATURE_BYTES = 150_000_000
+
+
+def _movie(selection, entries, stats):
+    contenders = []
+    blocked = False
+    discs = {}
+    largest_extra = largest_small = 0
+    for item in entries:
+        path = Path(item.path)
+        allowed = selection.permitted(item)
+        cd = re.fullmatch(r"(.+)[ ._-]cd(\d+)(\.[^./]+)", item.path, re.I)
+        if cd:
+            discs.setdefault((cd[1], cd[3]), []).append((cd[2], item, allowed))
+            continue
+        size = item.size
+        if size is not None and 0 < size < 1024:
+            continue  # A sub-KiB placeholder cannot carry a feature.
+        role = movie_labels.role(path, selection.media["lane"], sized=size is not None)
+        if role == "extra" and size is not None:
+            if size >= _FEATURE_BYTES:
+                largest_extra = max(largest_extra, size)
+        elif role != "feature":
+            blocked = True
+        elif size is not None and size < _FEATURE_BYTES:
+            largest_small = max(largest_small, size)
+        elif allowed:
+            contenders.append([item])
+        else:
+            blocked = True
+
+    for (stem, suffix), group in discs.items():
+        group.sort(key=lambda part: part[0])
+        complete = ([n for n, _, _ in group] == ["1", "2"]
+                    and all(ok and (v.size is None or v.size >= _FEATURE_BYTES) for _, v, ok in group)
+                    and movie_labels.role(Path(stem + suffix), selection.media["lane"],
+                                          sized=all(v.size is not None for _, v, _ in group)) == "feature")
+        if complete:
+            contenders.append([v for _, v, _ in group])
+        else:
+            blocked = True
+
+    selected = contenders[0] if len(contenders) == 1 and not blocked else []
+    # Neither a small unmarked video nor a large marked extra is harmless
+    # without a clear size gap. Two feature-sized versions always compete.
+    rival = max(largest_small, largest_extra)
+    if selected and rival and rival * 20 >= sum(v.size or 0 for v in selected):
+        selected = []
+    if stats is not None:
+        stats.update(excluded=stats["candidates"] - sum(map(len, contenders)), selected=len(selected))
+        if largest_small:
+            stats["small_rival"] = True
+        if contenders and not selected:
+            stats["ambiguous"] = True
+    return [[item.path, str(item.fileid)] for item in selected]
+
+
 def select(db, key, media, entries, known, *, stats=None):
     """Retain the size reference even after MP has moved the largest part."""
-    movie = media["kind"] == "movie"
-    # Never promote a leftover or a late sibling once the feature has been bound.
-    if not entries or (movie and known):
+    if not entries or (media["kind"] == "movie" and known):
         return []
-    row = None if movie else db.execute('SELECT peak FROM media_sizes WHERE id=?', (key,)).fetchone()
-    peak = 0 if movie else max([row[0] if row else 0] + [item.size for item in entries])
     selection = Selection(media)
+    if media["kind"] == "movie":
+        return _movie(selection, entries, stats)
+    row = db.execute('SELECT peak FROM media_sizes WHERE id=?', (key,)).fetchone()
+    peak = max([row[0] if row else 0] + [item.size for item in entries])
     accepted = []
-    cds = {}
-    features = 0
     for item in entries:
         pair = [item.path, str(item.fileid)]
-        if pair in known:
+        if pair in known or selection.allows(item, peak):
             accepted.append(pair)
-            continue
-        # Keep the existing two-CD package only when both siblings pass all
-        # native checks. A direct file or an unmatched part cannot opt in.
-        if movie and len(entries) > 1:
-            cd = re.fullmatch(r"(.+)[ ._-]cd(\d+)(\.[^./]+)", item.path, re.I)
-            if cd:
-                cds.setdefault((cd[1], cd[3]), []).append((cd[2], item))
-                continue
-        if selection.allows(item, peak):
-            accepted.append(pair)
-            features += 1
-    for (stem, suffix), group in cds.items():
-        if sorted(number for number, _ in group) != ["1", "2"]:
-            continue
-        label = Path(stem).name + suffix
-        if all(selection.allows(item, peak, paired_label=label) for _, item in group):
-            features += 1
-            accepted.extend([item.path, str(item.fileid)] for _, item in group)
     if stats is not None:
         stats.update(excluded=stats["candidates"] - len(accepted), selected=len(accepted))
-        if movie and features > 1:
-            stats.update(ambiguous=True, selected=0)
-    if movie and features > 1:
-        return []
-    if not movie and accepted and (not row or peak > row[0]):
+    if accepted and (not row or peak > row[0]):
         with db:
             db.execute('INSERT OR REPLACE INTO media_sizes VALUES (?,?)', (key, peak))
     return accepted

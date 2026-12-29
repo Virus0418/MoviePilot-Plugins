@@ -28,6 +28,11 @@ class MovieQueueTests(TestCase):
                            "【高清影视之家发布 www.SSDSSE.com】" + title + "[HDR+杜比视界双版本][简繁英双语合成尾部]"):
                 self.check_queue(name, "processing", parent=parent, mid=mid, title=title, year=year)
 
+    def test_original_path_with_publisher_reaches_mp_unchanged(self):
+        self.check_queue(fixture.GANTZ + ".mkv", "processing", mid="396263", title="杀戮都市：O", year="2016",
+                         parent="杀戮都市：O[简繁中字].Gantz.O.2016.BluRay.1080p.x264.DTS-HD.MA.5.1-NowYS",
+                         size=9_160_000_000)
+
     def test_release_notes_and_supplement_folders_have_different_roles(self):
         name = "Film.2026.2160p.mkv"
         for parent in ("【站点发布】电影[含预告和花絮]", "Film.2026 + Extras", "三块广告牌[无广告]",
@@ -42,6 +47,18 @@ class MovieQueueTests(TestCase):
                      "Film.2026[无广告]"):
             self.check_queue(leaf + ".mkv", "processing")
 
+    def test_purpose_with_trailing_tags_never_reaches_the_queue(self):
+        for leaf in ("Film.2016.Sample.x264", "Film.Official.Trailer.English.1080p", "Movie.Promo.H264",
+                     "电影.广告.请勿删除", "Clip.Preview.Dubbed", "Film.Teaser.AV1", "Film.Ad.Do.Not.Delete"):
+            self.check_queue(leaf + ".mkv", "missing", size=300_000_000)
+        for leaf in ("The.Sample.Movie", "Ad.Astra", "Now.Playing.Here", "[www.unknown.test]Film.2016"):
+            self.check_queue(leaf + ".mkv", "processing", size=4_000_000_000)
+
+    def test_numbered_and_format_only_features_need_no_parsed_title(self):
+        for label in ("001", "123456", "1080p", "2160p.HEVC", "[www.unknown.invalid]001",
+                      "www.unknown.invalid.1080p", "1917.2019.1080p"):
+            self.check_queue(label + ".mkv", "processing", parent="【www.example.test】Film", size=15_000_000_000)
+
     def test_disc_image_and_case(self):
         for suffix in ("iso", "ISO", "mkv", "MKV"):
             self.check_queue("【4KDIY中字】悲惨世界.Les.Miserables.2026.2160p.UHD.Blu-ray." + suffix, "processing")
@@ -55,7 +72,7 @@ class MovieQueueTests(TestCase):
             self.check_queue(label + ".iso", "missing" if issue else "processing")
             self.check_queue(template.format("2026.2160p") + ".ISO", "missing" if issue else "processing", parent=label)
 
-    def check_queue(self, name, state, parent=None, mid="1241803", title="悲惨世界", year="2026"):
+    def check_queue(self, name, state, parent=None, mid="1241803", title="悲惨世界", year="2026", size=66_000_000_000):
         with self.subTest(name=name, parent=parent), ExitStack() as scope:
             t = fixture.AdmissionTests()
             t.setUp()
@@ -67,7 +84,7 @@ class MovieQueueTests(TestCase):
             lane = fixture.item(t.c.root.path + "/" + t.media["lane"], "333", kind="dir")
             folder = fixture.item(lane.path + "/" + parent, "444", kind="dir") if parent else lane
             video = fixture.item(folder.path + "/" + name, "456")
-            video.size = 66000000000
+            video.size = size
             t.c.lookup.update({i.path: i for i in (lane, folder, video)})
             files = [video]
             if parent:

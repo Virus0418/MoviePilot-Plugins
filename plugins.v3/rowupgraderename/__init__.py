@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from hashlib import blake2s
 from pathlib import PurePosixPath
 from threading import RLock, Timer
-from time import monotonic
+from time import monotonic, time
 
 from app.schemas.file import FileItem
 from app.schemas.types import ChainEventType, EventType
@@ -14,6 +14,8 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+# ROW timestamps use whole seconds. An arrival in this second can predate the upgrade.
+_MOVIE_RULES_LOADED = int(time())
 _DEFAULT_ROOT = "/下载/洗版"
 _MARKER = re.compile(r"(?: \[ROW\.[A-P]{14}\])+$")
 _LETTERS = str.maketrans("0123456789abcdef", "ABCDEFGHIJKLMNOP")
@@ -35,7 +37,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.0"
+    plugin_version = "1.8.1"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"

@@ -2,6 +2,8 @@
 import re
 from unicodedata import normalize
 
+from app.domain.metainfo import MetaInfo
+
 _CLIP = r"samples?|trailers?|teasers?|featurettes?|advertisements?|promos?|previews?"
 _ROLE = r"样片|预告片?|花絮|片段|特辑|番外|宣传片|特别篇|特典|片花|樣片|預告片?|宣傳片|试看|試看"
 _AD = r"广告片?|廣告片?|福利|推广|赞助商?"
@@ -11,7 +13,8 @@ _EXTRA_DIR = re.compile(
     rf"(?:{_CLIP}|extras|bonus|ads)[\W_]"
     rf"|[\W_]*(?:{_CLIP}|extras?|bonus|ads?|(?:{_AD})(?:视频)?|(?:{_ROLE}|{_PROMOTION})[\u4e00-\u9fff]*)"
     r"(?:[ ._-]*\d+)?[\W_]*$")
-_EXTRA_FILE = re.compile(
+# Retain the old signal only to keep previously filtered tickets observation-only.
+_LEGACY_EXTRA = re.compile(
     rf"(?<![a-z0-9])(?:{_CLIP}|extras|bonus|ads)\d*(?![a-z])|(?<![a-z0-9])(?:extra|ad)(?=[\W_]*(?:\d|$))"
     rf"|(?:{_ROLE}|(?:^|[\W_])(?:{_AD}))(?:视频)?\d*(?=$|[\W_])"
     rf"|^(?:{_ROLE}|{_AD})[\u4e00-\u9fff]*$|(?:{_AD})(?:视频)?\d*$"
@@ -30,15 +33,72 @@ _SEGMENT = re.compile(
     r"|[续續]篇|分[碟盘盤段]|[碟盘盤][ ._-]*[一二三四五六七八九十0-9]+")
 
 
-def main_video(path, lane, paired_label=None):
+_PUBLISHER = re.compile(r"[\[【(]([^\]】)]*)[\]】)]")
+_SITE = re.compile(r"(?<![a-z0-9])www\.[a-z0-9-]+\.[a-z]{2,}(?=$|[\W_])", re.I)
+_ADDRESS = re.compile(r"(?:[a-z0-9-]+\.)+(?:com|net|org|xyz|top|vip|invalid|test|info|io|cn)")
+_EXTRA = re.compile(
+    rf"(?:^|[\W_])(?:{_AD})(?:视频)?\d*(?=$|[\W_])"
+    rf"|(?:{_ROLE})(?:视频)?\d*(?=$|[\W_])|^(?:{_ROLE}|{_AD})[\u4e00-\u9fff]*$|(?:{_AD})(?:视频)?\d*$"
+    rf"|{_PROMOTION}|^(?:立即|免费|点击)(?:注册|领取|下载|解锁)|(?:^|[\W_])extras[\W_]|https?://")
+
+_PURPOSE = re.compile(rf"(?:^|[\W_])(?:{_CLIP}|extras?|bonus|ads?)(?:视频)?\d*(?=$|[\W_])")
+_RELEASE = re.compile(
+    r"(?:^|[\W_])(?:(?:19|20)\d\d|\d{3,4}[pi]|[48]k|u?hd|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|"
+    r"[hx][ ._-]?26[45]|hevc|av[1c]|vp[89]|xvid|hdr\d*|dts|aac|official)(?=$|[\W_])")
+_AFTER_ROLE = re.compile(
+    r"(?:(?:en|zh|ja|ko|fr|de|es|ru|it)|eng(?:lish)?|french|german|spanish|italian|russian|japanese|korean|chinese|"
+    r"mandarin|cantonese|dubbed|subbed|multi|双语|国语|中字|字幕|请?勿删(?:除)?|do[ ._-]+not[ ._-]+(?:delete|remove))(?=$|[\W_])")
+
+
+def _supplement(text):
+    # A role inside a title can be followed by another title word. A role
+    # after release metadata, or followed by language/format tags, stands alone.
+    for match in _PURPOSE.finditer(text):
+        tail = text[match.end():].lstrip(" ._-[]【】()")
+        if (not tail or _RELEASE.search(text, 0, match.start())
+                or _RELEASE.match(tail) or _AFTER_ROLE.match(tail)):
+            return True
+    return False
+
+
+def _publisher(match):
+    note = match[1].casefold()
+    return " " if re.search(rf"www\.|https?://|发布|{_PROMOTION}", note) or _ADDRESS.fullmatch(note) else match[0]
+
+
+def _label(stem):
+    return _SITE.sub(" ", _PUBLISHER.sub(_publisher, stem)).strip(" ._-")
+
+
+def _has_subject(label):
+    leaf = MetaInfo(title=label, force_video=True)
+    return any(c.isalpha() for name in (leaf.cn_name, leaf.en_name) if name for c in name)
+
+
+def previously_excluded(path):
+    # Check the former rules only for tickets that might predate this plugin.
+    stem = normalize("NFKC", re.sub(r"[ ._-]cd[12]$", "", path.stem, flags=re.I))
+    return (_LEGACY_EXTRA.search(stem.casefold()) or re.fullmatch(r"\d{3,4}p|[48]k|u?hd", stem, re.I)
+            or not _has_subject(_label(stem)))
+
+
+def role(path, lane, *, sized):
     parts = path.parts
     if parts.count(lane) != 1:
-        return False
-    # A release can advertise extras or its publisher without being an extras folder.
+        return "unknown"
     for label in parts[parts.index(lane) + 1:-1]:
         text = normalize("NFKC", label).casefold()
-        if _EXTRA_DIR.match(text) or _SEGMENT.search(text):
-            return False
-    stem = normalize("NFKC", (paired_label or path.name).rsplit(".", 1)[0]).casefold()
-    return not (_SEGMENT.search(stem) or _EXTRA_FILE.search(stem)
-                or re.fullmatch(r"(?:\d{3,4}p|[48]k|hd|uhd)", stem))
+        if _SEGMENT.search(text):
+            return "unknown"
+        if _EXTRA_DIR.match(text):
+            return "extra"
+    stem = normalize("NFKC", path.stem)
+    # Strip publisher notes only from the evidence, never the source or MP exclusion path.
+    label = _label(stem)
+    text = label.casefold()
+    if not text or _ADDRESS.fullmatch(text) or _EXTRA.search(text) or _supplement(text):
+        return "extra"
+    if _SEGMENT.search(text):
+        return "unknown"
+    # Only old move histories can lack size. Keep their previous evidence requirement.
+    return "feature" if sized or _has_subject(label) else "unknown"

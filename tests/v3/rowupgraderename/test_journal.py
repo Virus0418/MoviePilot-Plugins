@@ -25,7 +25,7 @@ class JournalTests(TestCase):
 
     def test_other_work_is_unknown_and_explicit_failure_is_terminal(self):
         from app.plugins.rowupgraderename.page import _summary
-        video = self.t.add("Feature", 2000)
+        video = self.t.add("Feature", 2000_000_000)
         self.c.succeed([video])
         row = self.h.records.get_by_src(video.path, storage="u115")
         row.media_id = "123"
@@ -62,7 +62,7 @@ class JournalTests(TestCase):
         before = self.events()
         self.h.send()
         self.assertEqual(self.events(), before)
-        self.t.add("Unfamiliar.KOREAN.1080p", 10000)
+        self.t.add("Unfamiliar.KOREAN.1080p", 10000_000_000)
         proposal = self.h.send(movie_files=[])
         self.assertEqual(self.h.send(movie_files=proposal["movie_files"])["dispatch"], "accepted")
         scans = self.h.storage.list_files.call_count
@@ -104,7 +104,7 @@ class JournalTests(TestCase):
         self.assertEqual(self.events(), [])
 
     def test_display_is_not_binding_and_invalid_values_never_enter_events(self):
-        self.t.add("Anonymous", 2500)
+        self.t.add("Anonymous", 2500_000_000)
         self.assertEqual(self.h.send(title="same", year=2024)["state"], "processing")
         self.assertEqual(self.h.send(title="same", year="wrong")["state"], "processing")
         row, = self.h.plugin.records()["active"]
@@ -119,7 +119,7 @@ class JournalTests(TestCase):
         self.assertNotIn("secret", str(self.events()))
 
     def test_old_row_reuses_only_history_already_matched(self):
-        self.t.add("Unknown", 2500)
+        self.t.add("Unknown", 2500_000_000)
         self.h.payload.pop("title")
         self.h.payload.pop("year")
         self.h.payload.pop("diagnostics")
@@ -156,7 +156,7 @@ class JournalTests(TestCase):
         self.assertFalse(self.h.plugin.records()["active"])
 
     def test_failed_call_and_uncertain_claim_are_distinct(self):
-        self.t.add("Foreign", 2500)
+        self.t.add("Foreign", 2500_000_000)
         self.t.dispatch.side_effect = TimeoutError("secret")
         self.assertEqual(self.h.send()["state"], "unavailable")
         event = self.events()[-1]
