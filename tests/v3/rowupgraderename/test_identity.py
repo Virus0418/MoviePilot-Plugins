@@ -127,7 +127,7 @@ class IdentityTests(TestCase):
         self.h.records.get_by_src.return_value=NS(src_fileitem={"fileid": self.video.fileid}, status=True,
             type="电视剧", media_source="themoviedb",media_id="233593",
             dest_fileitem={"path":"/库/D S04E06"+_version(self.video.fileid)+".mkv"})
-        self.assertEqual(self.h.send()["state"],"failed")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
         self.call.assert_not_called()
 
     def test_new_lane_and_mismatched_identity(self):

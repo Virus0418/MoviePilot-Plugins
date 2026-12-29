@@ -156,7 +156,9 @@ class Journal:
             if self.called:
                 emit("dispatch", "attempted", "mp_call")
                 events[-1].update(time=self.started, accepted=None)
-            if state in ("done", "failed"):
+            if reply.get("reason") == "history_mismatch":
+                emit("history", "unknown", "history_mismatch")
+            elif state in ("done", "failed"):
                 emit("history", state, "history_match" if state == "done" else "history_failed")
             elif state in ("scope", "directory", "uncertain", "rejected"):
                 emit("selection", "blocked", state)

@@ -152,15 +152,88 @@ class AdmissionTests(TestCase):
 
     def test_moved_history_does_not_promote_remaining_sibling(self):
         self.package()
-        self.add("Another.File", 9000, False)
+        sibling = self.add("Another.File", 9000, False)
         path = self.pack.path + "/Already.Moved.mkv"
         history = NS(src=path, src_fileitem=dict(fileid="789", parent_fileid=self.pack.fileid),
                      status=True, type=self.kind.value, media_id="34307", media_source="themoviedb",
                      dest_fileitem={"path": "/library/Already.Moved.mkv"})
         self.h.records.list_success_by_src.return_value = [history]
         self.h.records.get_by_src.side_effect = lambda src, storage: history if src == path else None
-        self.assertEqual(self.h.send()["state"], "done")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
+        self.visible.remove(sibling)
+        self.add("Sample", 9000, False)
+        offer = self.h.send(mode="observe", movie_files=[])
+        self.assertTrue(offer["history_only"])
+        self.assertNotIn("retryable", offer)
+        self.assertEqual(offer["movie_files"], [["789", "Films/Already.Moved.mkv"]])
+        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
+        self.f.expire()
+        self.c.notify.assert_called_once()
         self.dispatch.assert_not_called()
+
+    def test_moved_extras_never_claim_success_or_enable_sibling_retry(self):
+        from app.plugins.rowupgraderename import receipts
+        self.retry_fixture()
+        for via_hook, name in ((False, "广告"), (False, "Sample"), (True, "Trailer"), (True, "广告")):
+            with self.subTest(via_hook=via_hook, name=name):
+                extra = self.add(name, 900, False)
+                extra.parent_fileid = self.pack.fileid
+                self.visible.remove(extra)
+                self.c.succeed([extra])
+                row = self.h.records.get_by_src(extra.path, storage="u115")
+                row.src_fileitem["parent_fileid"] = self.pack.fileid
+                if via_hook:
+                    receipts.remember(self.h.plugin, extra)
+                self.h.records.list_success_by_src.return_value = [] if via_hook else [row]
+                for _ in range(2):
+                    reply = self.h.send(diagnostics=True)
+                    self.assertEqual((reply["state"], reply["reason"]), ("uncertain", "history_mismatch"))
+                    self.assertNotIn("retryable", reply)
+                    self.assertFalse(self.h.plugin._quiet)
+                with closing(sqlite3.connect(self.database)) as db:
+                    self.assertFalse(db.execute("SELECT files FROM jobs").fetchall())
+                    with db:
+                        db.execute("DELETE FROM source_moves WHERE fid=?", (extra.fileid,))
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_intercepted_feature_only_settles_after_exact_read_only_confirmation(self):
+        from app.plugins.rowupgraderename import receipts
+        files = self.retry_fixture()
+        video, = self.real
+        video.parent_fileid = self.pack.fileid
+        receipts.remember(self.h.plugin, video)
+        self.visible.clear()
+        self.c.succeed([video])
+        offer = self.h.send()
+        self.assertTrue(offer["history_only"])
+        self.assertEqual(offer["movie_files"], files)
+        self.h.payload.pop("retry_since")
+        self.assertEqual(self.h.send(movie_files=[["999", files[0][1]]])["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
+        self.assertEqual(self.h.send(movie_files=files)["state"], "done")
+        self.f.expire()
+        self.c.restart()
+        self.assertEqual(self.h.send()["cms"], "accepted")
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_called_once()
+
+    def test_legacy_submit_checks_explicit_tags_by_bound_id_only(self):
+        self.package()
+        self.target.imdb_id = "tt1234567"
+        for index, label in enumerate(("Film.2024", "Film.{tmdb-99999}", "Film.tt9999999", "Film.2017.tt1234567")):
+            self.visible.clear()
+            video = self.add(label, 9000)
+            key = f"{index+1:064x}"
+            reply = self.h.send(key=key, batch=group([key]))
+            if index < 3:
+                self.assertEqual(reply["state"], "scope")
+                self.dispatch.assert_not_called()
+        self.dispatch.assert_called_once()
+        self.assertIs(self.dispatch.call_args.kwargs["mediainfo"], self.target)
+        self.assertEqual(self.dispatch.call_args.kwargs["fileitem"], video)
+        self.chain.recognize_by_meta.assert_not_called()
+        self.c.notify.assert_not_called()
 
     def test_observe_after_missing_only_claims_history(self):
         self.package()
@@ -212,7 +285,7 @@ class AdmissionTests(TestCase):
         self.h.records.get_by_src.side_effect = RuntimeError()
         self.assertEqual(self.h.send()["state"], "unavailable")
         self.h.records.get_by_src.side_effect = lambda *a, **kw: NS(src_fileitem={"fileid":"999"})
-        self.assertEqual(self.h.send(mode="retry", movie_files=files)["state"], "missing")
+        self.assertEqual(self.h.send(mode="retry", movie_files=files)["reason"], "history_mismatch")
         self.h.records.get_by_src.side_effect = None
         self.h.records.get_by_src.return_value = None
         self.visible.clear()

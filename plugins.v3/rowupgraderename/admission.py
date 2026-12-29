@@ -124,7 +124,7 @@ def select(db, key, media, entries, known, *, stats=None):
     if not entries or (movie and known):
         return []
     row = None if movie else db.execute('SELECT peak FROM media_sizes WHERE id=?', (key,)).fetchone()
-    peak = max([row[0] if row else 0] + [item.size for item in entries])
+    peak = 0 if movie else max([row[0] if row else 0] + [item.size for item in entries])
     selection = Selection(media)
     accepted = []
     cds = {}

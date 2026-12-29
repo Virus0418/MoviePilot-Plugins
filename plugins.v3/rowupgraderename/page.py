@@ -20,7 +20,8 @@ _REASONS = {
     "mp_admission": "已确认 MP 受理记录", "in_queue": "已查到对应的在途任务",
     "no_proof": "没有足够的受理证据", "mp_declined": "MP 明确拒绝了本次提交",
     "no_submission": "未发起整理", "mp_unavailable": "无法确认 MP 执行结果",
-    "history_match": "已核实对应来源和作品的整理记录", "history_failed": "整理失败或历史记录不匹配",
+    "history_match": "已核实对应来源和作品的整理记录", "history_failed": "MP 已记录整理失败",
+    "history_mismatch": "整理记录与来源、作品或目标不符，待核对",
     "await_history": "等待对应的整理记录", "scope": "来源不符", "directory": "目录无法核对",
     "uncertain": "票据已过期或记录不完整", "rejected": "已有拒绝记录",
 }
@@ -64,6 +65,8 @@ def _time(at):
 
 def _summary(row):
     state = row["state"]
+    if row["reason"] == "history_mismatch":
+        return "结果未知"
     if state in ("done", "failed", "declined", "accepted"):
         return _LABELS[state]
     if state == "pending" and row["reason"] == "in_queue":

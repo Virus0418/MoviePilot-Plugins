@@ -60,7 +60,7 @@ def previous(db, key):
     return json.loads(row[0]) if row else {}
 
 
-def earlier(db, host, root, selected, directories, since, upgrade, wash, known):
+def earlier(db, host, root, selected, directories, since, upgrade, wash, known, movie=None):
     """Use an exact 115 parent, never the release title or a path prefix alone."""
     sources = {}
 
@@ -87,7 +87,12 @@ def earlier(db, host, root, selected, directories, since, upgrade, wash, known):
         for row in host.history.list_success_by_src(directory, storage="u115", recursive=True):
             item = row.src_fileitem or {}
             if row.status and row.src and str(item.get("parent_fileid")) == parent and Path(row.src).parent == Path(directory):
-                add(parent, row.src, str(item.get("fileid")))
+                fid = str(item.get("fileid"))
+                if movie and Path(row.src).suffix.lower() in settings.RMT_MEDIAEXT and ID.fullmatch(fid):
+                    from .identity import matches
+                    if sources.get(fid, row.src) != row.src or not matches(row, movie):
+                        return None
+                add(parent, row.src, fid)
     return sources
 
 

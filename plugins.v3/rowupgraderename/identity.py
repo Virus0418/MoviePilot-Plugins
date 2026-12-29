@@ -130,14 +130,36 @@ def source_conflict(path, media):
     return not parts or not accepts_source(parts, media, set(_seasons(parts)))
 
 
-def dispatch(item, media):
+def legacy_movie_target(media, files):
+    """Old ROW cannot confirm leaves. Reuse MP's ID lookup for explicit tags only."""
+    from unicodedata import normalize
+    from .admission import Selection
+    labels = "\n".join("/".join(_parts(path)) for path, _ in files)
+    labels = normalize("NFKC", labels).casefold()
+    tmdb = r"tmdb[\W_]*(?:id[\W_]*)?(?:(movie|tv)[\W_]*)?([0-9]{1,16})(?![a-z0-9])"
+    if any(kind == "tv" or mid != media["tmdb_id"] for kind, mid in re.findall(tmdb, labels)):
+        return False
+    labels = re.sub(tmdb, " ", labels)
+    imdb = re.findall(r"(?:imdb[\W_]*(?:id[\W_]*)?(?:tt)?|(?<![a-z0-9])tt)([0-9]{7,12})(?![a-z0-9])", labels)
+    years = re.findall(r"(?<![a-z0-9])(?:19|20)[0-9]{2}(?![0-9]|\s*(?:[x×]1080|[kmgt]i?b|fps|hz|p))", labels)
+    if not years and not imdb:
+        return None
+    target = Selection(media).target
+    if (any(year != str(getattr(target, "year", "")) for year in years)
+            or any("tt" + number != getattr(target, "imdb_id", None) for number in imdb)):
+        return False
+    return target
+
+
+def dispatch(item, media, target=None):
     from app.chain.transfer.facade import TransferChain
     from app.schemas.types import MediaSource, MediaType
     # Use the native identity-aware entry point, never retry by title.
     ok, _ = TransferChain().do_transfer(
         fileitem=item, media_source=MediaSource.TMDB, media_id=media["tmdb_id"],
         mtype=MediaType.TV if media["kind"] == "tv" else MediaType.MOVIE,
-        season=media["season"] if media["kind"] == "tv" else None, force=False, background=True)
+        season=media["season"] if media["kind"] == "tv" else None, force=False, background=True,
+        **({"mediainfo": target} if target is not None else {}))
     return ok
 
 

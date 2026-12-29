@@ -30,6 +30,9 @@ class MovieQueueTests(TestCase):
         for suffix in ("iso", "ISO", "mkv", "MKV"):
             self.check_queue("【4KDIY中字】悲惨世界.Les.Miserables.2026.2160p.UHD.Blu-ray." + suffix, "processing")
 
+    def test_old_row_reuses_native_target_without_recognizing_again(self):
+        self.check_queue("Foreign.2015.1080p.mkv", "processing", mid="346646", title="老手", year="2015", legacy=True)
+
     def test_spec_order_never_hides_a_segment_or_a_clip(self):
         template = "【4KDIY中字】悲惨世界.Les.Miserables.{}.UHD.Blu-ray.HDR10.HEVC.Atmos.TrueHD.7.1"
         for spec, issue in cases():
@@ -39,7 +42,7 @@ class MovieQueueTests(TestCase):
             self.check_queue(label + ".iso", "missing" if issue else "processing")
             self.check_queue(template.format("2026.2160p") + ".ISO", "missing" if issue else "processing", parent=label)
 
-    def check_queue(self, name, state, parent=None, mid="1241803", title="悲惨世界", year="2026"):
+    def check_queue(self, name, state, parent=None, mid="1241803", title="悲惨世界", year="2026", legacy=False):
         with self.subTest(name=name, parent=parent), ExitStack() as scope:
             t = fixture.AdmissionTests()
             t.setUp()
@@ -91,8 +94,11 @@ class MovieQueueTests(TestCase):
             TransferChain.__init__(real, runtime_context=ctx)
             h.in_queue.side_effect = ctx.transfer_admission_repository.get_task_id_by_identity
             t.dispatch.side_effect = real.do_transfer
-            result = h.send(movie_files=[])
-            if state == "processing":
+            result = h.send() if legacy else h.send(movie_files=[])
+            if legacy:
+                t.chain.recognize_media.assert_called_once()
+                self.assertIs(t.dispatch.call_args.kwargs["mediainfo"], t.chain.recognize_media.return_value)
+            elif state == "processing":
                 self.assertEqual(result["state"], "sources")
                 self.assertEqual(result["movie_files"], [[video.fileid, parent + "/" + name if parent else name]])
                 t.dispatch.assert_not_called()

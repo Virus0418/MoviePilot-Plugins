@@ -7,6 +7,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
 from app.sdk.config import settings
 from . import identity
@@ -104,7 +105,7 @@ def _folder(host, folder_id, upgrade, wash):
     return None
 
 
-def _moved(host, root, ids, directories=None):
+def _moved(host, root, ids, directories=None, movie=None):
     # Only a matching top-level ID can establish identity before the first
     # listing. Never redispatch a path reconstructed from history.
     found = {}
@@ -115,17 +116,20 @@ def _moved(host, root, ids, directories=None):
         if (not row.status or not _NUMBER.fullmatch(fid) or ".." in path.parts
                 or path.suffix.lower() not in settings.RMT_MEDIAEXT):
             continue
-        if fid in ids and path.parent == root and host.dispatcher.is_transfer_candidate_path(path):
-            found.setdefault(fid, row)
-        elif directories is not None and parent in ids and path.parent.parent == root:
+        if directories is not None and parent in ids and path.parent.parent == root:
             if directories.setdefault(parent, str(path.parent)) != str(path.parent):
                 raise ValueError("conflicting source directory")
-            found.setdefault(fid, row)
+        elif fid not in ids or path.parent != root or not host.dispatcher.is_transfer_candidate_path(path):
+            continue
+        if movie and (not identity.matches(row, movie) or fid in found and found[fid].src != row.src):
+            return None
+        found.setdefault(fid, row)
     return found
 
 
 def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None):
     root = Path(folder.path)
+    movie = admission[2] if admission and admission[2]["kind"] == "movie" else None
     pending, files, visited = [(folder, root, 0)], [], set()
     candidates = []
     count = 0
@@ -151,7 +155,7 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     or path.name != item.name or not _NUMBER.fullmatch(fid)
                     or path.is_relative_to(wash) != upgrade):
                 return "scope"
-            if admission and admission[2]["kind"] == "movie":
+            if movie:
                 parent_id = getattr(item, "parent_fileid", None)
                 if (fid in identifiers or identity.lane(path.relative_to(root))
                         or parent_id and str(parent_id) != str(parent.fileid)):
@@ -183,22 +187,37 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     candidates.append(item)
                 else:
                     files.append([str(path), fid])
-    if admission:
-        from .admission import select
-        if stats is not None:
-            stats.update(candidates=count, excluded=count, selected=0)
-        files.extend(select(*admission, candidates, known, stats=stats))
     moved = {}
+    prior = {}
     missing = selected - found - {fid for _, fid in known}
     if receipt:
-        prior = earlier(db, host, root, selected, directories, since, upgrade, wash, known)
+        prior = earlier(db, host, root, selected, directories, since, upgrade, wash, known, movie=movie)
+        if prior is None:
+            return "history_mismatch"
+        visible = {(item.path, str(item.fileid)) for item in candidates}
         for fid, path in prior.items():
-            if [path, fid] not in files and [path, fid] not in known and (result := host.result(path, fid)):
+            if (path, fid) in visible or [path, fid] in files or [path, fid] in known:
+                continue
+            if result := host.result(path, fid):
+                parent = (result.src_fileitem or {}).get("parent_fileid")
+                if (movie and parent and Path(path).parent.parent == root
+                        and directories.get(str(parent)) != str(Path(path).parent)):
+                    return "history_mismatch"
                 moved[fid] = result
                 files.append([path, fid])
+            elif movie:
+                return "history_mismatch"
         missing -= directories.keys()
     if missing and (not known or receipt):
-        direct = _moved(host, root, missing, directories if receipt else None)
+        direct = _moved(host, root, missing, directories if receipt else None, movie=movie)
+        if direct is None:
+            return "history_mismatch"
+        if movie:
+            for fid, row in direct.items():
+                latest = host.result(row.src, fid)
+                if not latest or not latest.status or getattr(latest, "src", None) != row.src:
+                    return "history_mismatch"
+                direct[fid] = latest
         if receipt:
             if any(Path(row.src).is_relative_to(wash) != upgrade for row in direct.values()):
                 return "scope"
@@ -209,9 +228,29 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
             observed.extend((fid, row.src, (row.src_fileitem or {}).get("size")) for fid, row in direct.items())
         if missing - moved.keys():
             return "missing"
-    # A moved feature must not make a remaining sibling the new sole candidate.
-    if admission and admission[2]["kind"] == "movie" and moved:
-        files = [[path, fid] for path, fid in files if fid in moved]
+    if admission:
+        from .admission import select
+        # A moved video must pass the same exclusions and uniqueness check as
+        # its visible siblings. A discarded receipt never authorizes a retry.
+        if movie and moved:
+            for path, fid in files:
+                source = Path(path)
+                history = moved[fid]
+                if (not _same_source(history, path, fid) or history.status and not identity.matches(history, movie)
+                        or fid in identifiers or len(candidates) >= 512 or identity.lane(source.relative_to(root))
+                        or "BDMV" in (part.upper() for part in source.parts)
+                        or not host.dispatcher.is_transfer_candidate_path(source)):
+                    return "history_mismatch"
+                candidates.append(SimpleNamespace(path=path, fileid=fid))
+            count += len(files)
+            files.clear()
+        if stats is not None:
+            stats.update(candidates=count, excluded=count, selected=0)
+        files.extend(select(*admission, candidates, known, stats=stats))
+        if movie:
+            accepted = {fid for _, fid in files}
+            if not prior.keys() <= accepted or (moved and accepted != moved.keys()):
+                return "history_mismatch"
     if receipt and any(not any(Path(path).is_relative_to(base) for path, _ in [*files, *known])
                        for base in directories.values()):
         return "missing"
@@ -291,7 +330,16 @@ def _retry_block(db, key, fid, history, pending):
     return None
 
 
-def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal):
+def _mismatch():
+    return {"state": "uncertain", "dispatch": "unknown", "reason": "history_mismatch"}
+
+
+def _same_source(row, path, fid):
+    return (str((getattr(row, "src_fileitem", None) or {}).get("fileid")) == fid
+            and getattr(row, "src", path) == path)
+
+
+def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal, target):
     later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
     if later and time.time() < later[0]:
         return
@@ -319,7 +367,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     try:
         journal.called += 1
         journal.started = int(time.time())
-        ok = identity.dispatch(current, media) if media else host.dispatch(current)
+        ok = identity.dispatch(current, media, target) if media else host.dispatch(current)
         # MP can also return True after skipping a duplicate. Only the
         # admission repository can confirm that this source entered the queue.
         if ok is False:
@@ -335,7 +383,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
                 db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False, target=None):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -349,13 +397,24 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
         if fid in evidence:
             continue
         failed.discard(fid)
-        result = observed_status[fid][0] if fid in observed_status else moved.get(fid) or host.result(path, fid)
+        if fid in observed_status:
+            result = observed_status[fid][0]
+        elif fid in moved:
+            result = moved[fid]
+        elif media and media["kind"] == "movie":
+            result = host.history.get_by_src(path, storage="u115")
+        else:
+            result = host.result(path, fid)
+        if media and media["kind"] == "movie" and result and not _same_source(result, path, fid):
+            return _mismatch()
         if result and result.status:
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
             if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
                 evidence[fid] = _span(result, dest)
                 if media:
                     journal.matched(result)
+            elif media:
+                return _mismatch()
             else:
                 failed.add(fid)
         elif cms and result and host.finished_failure(path, result):
@@ -363,12 +422,14 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
         elif (observed_status[fid][1] if fid in observed_status else host.pending(path)):
             pending = True
         else:
+            if media and result and result.status is not False:
+                return _mismatch()
             if result:
                 failed.add(fid)
             elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
-                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal)
+                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal, target)
         if time.monotonic() >= deadline:
             break
     with db:
@@ -464,7 +525,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     or not all(type(n) is int and n > 0 for n in episodes)
                     or media and "numbering" in media and not set(episodes).issubset(media["numbering"]["episodes"])):
                 return {"state": "scope"}
-        readonly = mode == "observe" and modern
+        confirmation = media and media["kind"] == "movie" and payload.get("movie_files")
+        readonly = mode == "observe" and (modern or bool(confirmation))
         retry = mode == "retry"
         checking = retry or (readonly and "retry_since" in payload)
         if checking:
@@ -479,7 +541,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     or len(payload["movie_files"]) != int(retry)):
                 return {"state": "uncertain"}
         if (mode not in ("legacy", "submit", "advance", "retry") and not readonly
-                or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly else 0)
+                or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly and modern else 0)
                 or expires > now + 3660):
             return {"state": "uncertain"}
         binding = [folder, sorted(ids), upgrade, str(wash)]
@@ -552,6 +614,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
                              (db, key, media) if media else None, journal.selection)
                 if isinstance(plan, str):
+                    if plan == "history_mismatch":
+                        return _mismatch()
                     return {"state": plan}
                 files, moved = plan
             if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):
@@ -559,19 +623,36 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             # Reuse MP reads only within this single observation. A later retry
             # checks again, as do native admission and the post-call proof.
             observed_status = {}
-            if movie and not row and not moved and (readonly or checking):
+            legacy_movie = movie and not row and not moved and "movie_files" not in payload
+            if movie and not row and not moved and (readonly or checking or legacy_movie):
                 for source, fid in files:
                     history = host.history.get_by_src(source, storage="u115")
-                    if history and str((history.src_fileitem or {}).get("fileid")) != fid:
+                    if history and (not _same_source(history, source, fid)
+                                    or history.status and not identity.matches(history, media)):
                         journal.blocked = "prior_history"
-                        return {"state": "missing", "dispatch": "unknown"}
+                        return _mismatch()
                     queued = None if history and history.status else host.pending(source)
                     observed_status[fid] = (history, queued)
-            if movie and not row and not moved and "movie_files" in payload:
+            target = None
+            if legacy_movie and not readonly:
+                if all(history or queued for history, queued in observed_status.values()):
+                    readonly = True
+                else:
+                    target = identity.legacy_movie_target(media, files)
+                    if target is False:
+                        return {"state": "scope"}
+            if movie and not row and "movie_files" in payload:
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
-                if checking:
+                if moved:
+                    if payload["movie_files"] == []:
+                        return dict(state="sources", key=key, protocol=3, media=media,
+                                    movie_files=sources, history_only=True)
+                    if payload["movie_files"] != sources:
+                        return _mismatch()
+                    readonly = True
+                elif checking:
                     fid = files[0][1]
                     journal.blocked = _retry_block(db, key, fid, *observed_status[fid]) if len(files) == 1 else "no_clearance"
                     if journal.blocked:
@@ -581,7 +662,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                     movie_files=sources, retryable=True)
                 if payload["movie_files"] == [] and not readonly:
                     return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
-                if (retry or not readonly) and payload["movie_files"] != sources:
+                if (retry or not readonly or payload["movie_files"]) and payload["movie_files"] != sources:
                     return {"state": "scope"}
             if readonly and observed_status and not any(result or queued for result, queued in observed_status.values()):
                 # A read-only poll cannot create a dispatchable plan.
@@ -608,7 +689,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
                               journal=journal, observed_status=observed_status if readonly else {},
-                              cms=bool(cms), readonly=readonly, media=media, retry=retry)
+                              cms=bool(cms), readonly=readonly, media=media, retry=retry,
+                              target=target)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)

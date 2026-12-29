@@ -23,6 +23,30 @@ class JournalTests(TestCase):
     def events(self):
         return self.h.plugin.records(self.trace)["records"]
 
+    def test_other_work_is_unknown_and_explicit_failure_is_terminal(self):
+        from app.plugins.rowupgraderename.page import _summary
+        video = self.t.add("Feature", 2000)
+        self.c.succeed([video])
+        row = self.h.records.get_by_src(video.path, storage="u115")
+        row.media_id = "123"
+        self.h.records.get_by_src.side_effect = None
+        self.h.records.get_by_src.return_value = row
+        for success, state, reason, summary in (
+                (True, "uncertain", "history_mismatch", "结果未知"),
+                (False, "failed", "history_failed", "MP 整理失败")):
+            row.status = success
+            if not success:
+                row.media_id = self.t.media["tmdb_id"]
+            reply = self.h.send(mode="observe")
+            self.assertEqual(reply["state"], state)
+            event = reply["diagnostics"][-1]
+            self.assertEqual((event["stage"], event["reason"], event["attempts"]), ("history", reason, 0))
+            self.assertEqual(_summary(self.events()[-1]), summary)
+            self.assertIn(summary, str(self.h.plugin.get_page()))
+            self.assertFalse(self.h.plugin._quiet)
+        self.t.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
     def test_title_before_admission_and_one_task_after_restart_and_backup(self):
         self.assertEqual(self.h.plugin.records(), {"active": [], "history": []})
         self.assertFalse(self.db.exists())
