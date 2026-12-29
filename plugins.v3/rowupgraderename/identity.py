@@ -86,7 +86,7 @@ def prepare(host, parent, media):
     if (not entry or entry.storage != "u115" or entry.type != "dir" or Path(entry.path) != path
             or not re.fullmatch("[1-9][0-9]{0,19}", str(entry.fileid)) or str(entry.fileid) == str(parent.fileid)):
         return {"state": "directory"}
-    return {"state": "ready", "protocol": 3, "folder": str(entry.fileid), "media": media}
+    return {"state": "ready", "folder": str(entry.fileid), "media": media}
 
 
 def incompatible(item, info, meta):

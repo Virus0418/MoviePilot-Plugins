@@ -35,7 +35,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.6.2"
+    plugin_version = "1.7.0"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -242,7 +242,21 @@ class RowUpgradeRename(_PluginBase):
 
     def organize(self, payload: dict) -> dict:
         from .organize import handoff
-        return handoff(self, payload, _version)
+        reply = handoff(self, payload, _version)
+        if reply["state"] == "incompatible":
+            from .protocol import PROTOCOL
+            peer = payload.get("protocol")
+            if type(peer) is int and 0 < peer < PROTOCOL:
+                logger.warning("整理协议不兼容，请升级 ROW。")
+            elif type(peer) is int and peer > PROTOCOL:
+                logger.warning("整理协议不兼容，请升级 MP 的 ROW 整理助手。")
+            else:
+                logger.warning("无法确认整理协议，请核对 ROW 和整理助手的协议版本。")
+        return reply
+
+    def records(self, trace_id=None):
+        from .journal import records
+        return records(self, trace_id)
 
     def get_form(self) -> tuple[list[dict], dict]:
         return [{"component": "VForm", "content": [
@@ -269,7 +283,9 @@ class RowUpgradeRename(_PluginBase):
                "cms_enabled": False, "cms_url": "", "cms_token": ""}
 
     def get_page(self) -> list[dict]:
-        return []
+        from .journal import records
+        from .page import detail
+        return detail(records(self, include_events=True))
 
     def stop_service(self) -> None:
         with self._lock:

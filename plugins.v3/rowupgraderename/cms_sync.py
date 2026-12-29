@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 from app.sdk.config import settings
 
 from . import receipts
+from .protocol import PROTOCOL
 
 _HEX = re.compile("[0-9a-f]{64}")
 
@@ -55,8 +56,18 @@ def _tables(db):
     """)
 
 
-def _binding(config, wash):
-    return sha256(json.dumps([config[0].geturl(), config[1], str(wash)]).encode()).hexdigest()
+def _binding(config, wash, *, previous=False):
+    # Each batch member needs its own approval. Timers never inherit a connection check.
+    fields = [config[0].geturl(), config[1], str(wash)]
+    if not previous:
+        fields.append(PROTOCOL)
+    return sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def needs_confirmation(db, key, config, wash):
+    _tables(db)
+    row = db.execute("SELECT binding FROM cms_parts WHERE id=?", (key,)).fetchone()
+    return bool(row and json.loads(row[0])[0] == _binding(config, wash, previous=True))
 
 
 def _complete(batch, inventory, files, ids):
@@ -100,8 +111,9 @@ def register(db, payload, config, wash, files, observed, new, expires, *, direct
         # A legacy link may still carry a byte count or a manifest. Never
         # change its CMS destination or move its ticket to another batch.
         prior, original = json.loads(row[0])
-        if (directories is None or prior != binding or original["digest"] != digest
-                or original["count"] != count):
+        if (prior not in (binding, _binding(config, wash, previous=True))
+                or original["digest"] != digest or original["count"] != count
+                or directories is None and original != batch):
             return "blocked"
     if directories is not None:
         if not receipts.bind(db, key, directories, payload):

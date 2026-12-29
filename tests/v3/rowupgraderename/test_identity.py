@@ -24,8 +24,8 @@ class IdentityTests(TestCase):
         self.entries = {x.path:x for x in (h.root,self.folder,self.video,h.src)}
         h.storage.get_file_item.side_effect=lambda storage,path:self.entries.get(str(path))
         h.storage.list_files.return_value=[self.video]
-        self.pre = dict(mode="prepare",protocol=3,media=self.media,folder="123",upgrade=True)
-        h.payload.update(parent="123",folder="222",media=self.media,protocol=3)
+        self.pre = dict(mode="prepare",protocol=4,media=self.media,folder="123",upgrade=True)
+        h.payload.update(parent="123",folder="222",media=self.media,protocol=4)
         mock = patch("app.chain.transfer.facade.TransferChain")
         self.call = mock.start().return_value.do_transfer
         self.addCleanup(mock.stop)
@@ -127,7 +127,7 @@ class IdentityTests(TestCase):
         self.h.records.get_by_src.return_value=NS(src_fileitem={"fileid": self.video.fileid}, status=True,
             type="电视剧", media_source="themoviedb",media_id="233593",
             dest_fileitem={"path":"/库/D S04E06"+_version(self.video.fileid)+".mkv"})
-        self.assertEqual(self.h.send()["state"],"failed")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
         self.call.assert_not_called()
 
     def test_new_lane_and_mismatched_identity(self):

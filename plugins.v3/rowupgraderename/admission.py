@@ -6,7 +6,7 @@ import re
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 from . import movie_identity
-from .movie_labels import movie_label
+from .movie_labels import main_video
 from .movie_identity import name as _name
 
 
@@ -50,11 +50,10 @@ def accepts_source(parts, media, seasons):
 
 
 class Selection:
-    """Use MP's own metadata; a lane name or a large size alone proves nothing."""
+    """Filter movie files locally. Only episode admission uses MP metadata."""
 
     def __init__(self, media):
         self.media = media
-        self.rejection = None
         self.kind = MediaType.TV if media['kind'] == 'tv' else MediaType.MOVIE
 
     @cached_property
@@ -79,21 +78,20 @@ class Selection:
     def titles(self):
         return movie_identity.titles(self.target)
 
-    @cached_property
-    def movie(self):
-        return movie_identity.MovieIdentity(self.target)
-
     def same_work(self, info):
         return (info and info.type == self.kind and
                 str(getattr(info, 'tmdb_id', '') or
                     (info.media_id if info.media_source == MediaSource.TMDB else '')) == self.media['tmdb_id'])
 
     def allows(self, item, peak, *, paired_label=None):
-        from app.chain.transfer.history import TransferHistoryOwner
+        # The MP helper prints the complete source path on a match. Apply its
+        # case-insensitive exclusion expressions quietly at this boundary.
         path = Path(item.path)
         if (any(m in item.path for m in ('/@Recycle/', '/#recycle/', '/.', '/@eaDir')) or
-                TransferHistoryOwner._is_blocked_by_exclude_words(item.path, self.words)):
+                any(word and re.search(word, item.path, re.I) for word in self.words)):
             return False
+        if self.kind == MediaType.MOVIE:
+            return main_video(path, self.media["lane"], paired_label)
         # A path parser can inherit the movie's title from its parent even for a
         # tiny unrelated clip. Keep the file's own evidence separate.
         leaf = MetaInfo(title=path.stem)
@@ -104,56 +102,33 @@ class Selection:
         clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片)(?:$|[ ._\-])', path.stem)
         if clip and not any(_name(clip[1]) in title for title in self.titles):
             return False
-        if self.kind == MediaType.TV:
-            # MP's video planner requires an episode. Preserve bare episode
-            # names and MP's own multi-episode parser, including short shows.
-            if full.begin_episode is None:
-                return False
-            if leaf.begin_episode is not None and (not small or not _names(leaf)):
-                return True
-        else:
-            # Parse every component below the dedicated lane. MP metadata may
-            # retain just the first ID and borrow its title from an ancestor.
-            parts = path.parts
-            lane = self.media["lane"]
-            if parts.count(lane) != 1:
-                return False
-            labels = (*parts[parts.index(lane) + 1:-1], paired_label or path.name)
-            for i, label in enumerate(reversed(labels)):
-                issue = movie_label(label, movie_identity.labels(self.target), self.movie.year,
-                                    self.movie.tmdb_id, getattr(self.target, "imdb_id", None), leaf=i == 0)
-                if issue:
-                    if not i and issue != "identity":
-                        self.rejection = issue
-                    return False
-            names = _names(leaf)
-            if not names or self.movie.conflicts(leaf, names):
-                if names:
-                    self.rejection = self.movie.explicit_conflict(leaf)
-                return False
-            if names & self.movie.titles and not small:
-                return True
+        # MP's video planner requires an episode. Preserve bare episode
+        # names and MP's own multi-episode parser, including short shows.
+        if full.begin_episode is None:
+            return False
+        if leaf.begin_episode is not None and (not small or not _names(leaf)):
+            return True
         # Only a positive native match can promote an outlier. A tiny video
         # cannot borrow its parent's name, even if the folder is a perfect hit.
         probe = leaf if small else full
         if not _names(probe):
             return False
         recognized = self.chain.recognize_by_meta(probe, mtype=self.kind)
-        if self.same_work(recognized):
-            return True
-        return (self.kind == MediaType.MOVIE and not small
-                and self.movie.resolves_omitted_number(leaf, names, recognized))
+        return self.same_work(recognized)
 
 
-def select(db, key, media, entries, known, *, reasons=None):
+def select(db, key, media, entries, known, *, stats=None):
     """Retain the size reference even after MP has moved the largest part."""
-    if not entries:
+    movie = media["kind"] == "movie"
+    # Never promote a leftover or a late sibling once the feature has been bound.
+    if not entries or (movie and known):
         return []
-    row = db.execute('SELECT peak FROM media_sizes WHERE id=?', (key,)).fetchone()
-    peak = max([row[0] if row else 0] + [item.size for item in entries])
+    row = None if movie else db.execute('SELECT peak FROM media_sizes WHERE id=?', (key,)).fetchone()
+    peak = 0 if movie else max([row[0] if row else 0] + [item.size for item in entries])
     selection = Selection(media)
     accepted = []
     cds = {}
+    features = 0
     for item in entries:
         pair = [item.path, str(item.fileid)]
         if pair in known:
@@ -161,22 +136,28 @@ def select(db, key, media, entries, known, *, reasons=None):
             continue
         # Keep the existing two-CD package only when both siblings pass all
         # native checks. A direct file or an unmatched part cannot opt in.
-        if media["kind"] == "movie" and len(entries) > 1:
+        if movie and len(entries) > 1:
             cd = re.fullmatch(r"(.+)[ ._-]cd(\d+)(\.[^./]+)", item.path, re.I)
             if cd:
                 cds.setdefault((cd[1], cd[3]), []).append((cd[2], item))
                 continue
         if selection.allows(item, peak):
             accepted.append(pair)
+            features += 1
     for (stem, suffix), group in cds.items():
         if sorted(number for number, _ in group) != ["1", "2"]:
             continue
         label = Path(stem).name + suffix
         if all(selection.allows(item, peak, paired_label=label) for _, item in group):
+            features += 1
             accepted.extend([item.path, str(item.fileid)] for _, item in group)
-    if not accepted and len(entries) == 1 and reasons is not None and selection.rejection:
-        reasons.append(selection.rejection)
-    if accepted and (not row or peak > row[0]):
+    if stats is not None:
+        stats.update(excluded=stats["candidates"] - len(accepted), selected=len(accepted))
+        if movie and features > 1:
+            stats.update(ambiguous=True, selected=0)
+    if movie and features > 1:
+        return []
+    if not movie and accepted and (not row or peak > row[0]):
         with db:
             db.execute('INSERT OR REPLACE INTO media_sizes VALUES (?,?)', (key, peak))
     return accepted
