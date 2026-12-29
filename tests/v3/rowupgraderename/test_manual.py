@@ -33,6 +33,16 @@ class ManualMovie(TestCase):
         return dict(mode="manual_submit", size=result["size"], stamp=result["stamp"], movie_files=self.files,
                     until=int(time()) + 25, grant="a"*32)
 
+    def test_supplements_are_not_offered_for_manual_submission(self):
+        for label in ("Film.2016.Sample.x264", "Film.Official.Trailer.English.1080p", "Movie.Promo.H264",
+                      "电影.广告.请勿删除", "Movie.Teaser.Japanese", "Film.2019.Preview.Exclusive"):
+            with self.subTest(label=label):
+                self.t.visible.clear()
+                self.t.add(label, 300_000_000, False)
+                self.assertEqual(self.send()["state"], "missing")
+        self.t.dispatch.assert_not_called()
+        self.t.c.notify.assert_not_called()
+
     def test_old_filtered_ticket_requires_one_new_click_without_renaming(self):
         from test_cms_sync import manifest
         self.t.visible.clear()
@@ -194,6 +204,17 @@ class ManualMovie(TestCase):
             "job"+self.video.fileid if src_path in self.t.queued else None)
         self.assertEqual(self.send(**self.offer())["dispatch"], "accepted")
         return self.settle_failure()
+
+    def test_original_publisher_name_can_retry_a_settled_failure(self):
+        self.t.visible.clear()
+        self.video = self.t.add(fixture.GANTZ, 9_160_000_000)
+        self.files = [[self.video.fileid, "Films/" + self.video.name]]
+        self.first()
+        self.assertEqual(self.send("manual_result", grant="a"*32)["reason"], "space")
+        second = self.fresh("b")
+        self.assertEqual(self.send(**second)["dispatch"], "accepted")
+        self.assertEqual(self.send(**second)["state"], "pending")
+        self.t.dispatch.assert_called_once()
 
     def test_same_task_two_revisions_then_success_without_erasing_history(self):
         from app.db.models.transferpending import TransferPending

@@ -17,6 +17,8 @@ class AdmissionTests(TestCase):
         self.f = fixture.ReceiptTests()
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()
+        # Normal fixtures represent a running plugin, not the ambiguous second of an upgrade.
+        self.enterContext(mock.patch("app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", self.f.now - 1))
         self.c, self.h = self.f.c, self.f.h
         self.dispatch = self.patch("app.chain.transfer.facade.TransferChain").return_value.do_transfer
         self.dispatch.return_value = (True, "ok")
@@ -95,6 +97,40 @@ class AdmissionTests(TestCase):
             self.assertEqual((c.kwargs["media_id"],c.kwargs["mtype"],c.kwargs["season"]),
                              ("34307",self.kind,self.media["season"] or None))
         self.h.transfer.assert_not_called()
+
+    def test_purpose_tags_survive_trailing_metadata_and_do_not_claim_history(self):
+        self.package()
+        for label in ("Film.2016.Sample.x264", "Film.Official.Trailer.English.1080p", "Movie.Promo.H264",
+                      "电影.广告.请勿删除", "Film.Trailer.HD", "Film.Sample.HEVC", "Release.Teaser.H.265",
+                      "Film.2023.Featurette.Behind.The.Scenes", "Film.Preview.French", "片名.廣告.更多好片",
+                      "Movie.Sample视频", "Film.Teaser.Blu-Ray", "Film.Trailer.zh-CN", "Film.Promo.VP9"):
+            with self.subTest(label=label):
+                self.visible.clear()
+                clip = self.add(label, 300_000_000, False)
+                self.assertEqual(self.h.send(movie_files=[])["state"], "missing")
+                self.visible.clear()
+                row = NS(src=clip.path, status=True, type=self.kind.value, media_id="34307", media_source="themoviedb",
+                         src_fileitem=dict(fileid=clip.fileid, parent_fileid=self.pack.fileid, size=clip.size),
+                         dest_fileitem={"path": "/library/" + clip.name})
+                self.h.records.list_success_by_src.return_value = [row]
+                self.h.records.get_by_src.return_value = row
+                self.h.records.get_by_src.side_effect = None
+                result = self.h.send(mode="observe", movie_files=[])
+                self.assertEqual(result.get("reason"), "history_mismatch")
+                self.assertNotIn("movie_files", result)
+                self.assertFalse(self.h.plugin._quiet)
+                self.h.records.list_success_by_src.return_value = []
+                self.h.records.get_by_src.return_value = None
+        self.c.notify.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_small_encoded_sample_cannot_block_a_feature(self):
+        self.package()
+        film = self.add("Film.2016", 4_000_000_000)
+        self.add("Film.2016.Sample.x264", 30_000_000, False)
+        self.assertEqual(self.h.send()["dispatch"], "accepted")
+        self.assertEqual(self.dispatch.call_args.kwargs["fileitem"].path, film.path)
+        self.finish()
 
     def test_leaf_evidence_never_borrows_the_release_title(self):
         self.package(release="Film.2016.1080p")
@@ -496,6 +532,41 @@ class AdmissionTests(TestCase):
                               retry_since=now-180, movie_files=[])
         self.database = self.h.plugin.get_data_path() / "organize.sqlite3"
         return [[video.fileid, "Films/Anonymous.mkv"]]
+
+    def test_newly_eligible_name_requires_arrival_after_load_even_without_diagnostics(self):
+        self.package()
+        video = self.add(GANTZ, 9_160_000_000)
+        now = self.f.now
+        self.h.payload.update(submitted=now-300, expires=now+3400, movie_files=[])
+        files = [[video.fileid, "Films/" + video.name]]
+        db_path = self.h.plugin.get_data_path() / "organize.sqlite3"
+        for loaded in (now-200, now-1):
+            with mock.patch("app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", loaded):
+                for mode, confirmed in (("submit", []), ("submit", files), ("retry", files), ("observe", [])):
+                    reply = self.h.send(mode=mode, movie_files=confirmed, retry_since=now-180)
+                    self.assertEqual(reply.get("dispatch"), "not_sent")
+                    self.assertNotIn("retryable", reply)
+                    with closing(sqlite3.connect(db_path)) as db, db:
+                        self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+                        db.execute("DROP TABLE trace_events")
+                        db.execute("DROP TABLE trace_tasks")
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_newly_eligible_name_can_arrive_late_under_current_rules(self):
+        self.package()
+        now = self.f.now
+        with mock.patch("app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", now-400):
+            self.h.payload.update(submitted=now-300, expires=now+3400, movie_files=[])
+            self.assertEqual(self.h.send()["state"], "missing")
+            video = self.add(GANTZ, 9_160_000_000)
+            offer = self.h.send(mode="observe", retry_since=now-180)
+            self.assertTrue(offer["retryable"])
+            self.assertEqual(offer["movie_files"], [[video.fileid, "Films/" + video.name]])
+            self.dispatch.assert_not_called()
+            reply = self.h.send(mode="retry", retry_since=now-180, movie_files=offer["movie_files"])
+            self.assertEqual(reply["dispatch"], "accepted")
+            self.dispatch.assert_called_once()
 
     def test_only_explicit_retry_admits_once_after_restart_and_restore(self):
         files = self.retry_fixture()

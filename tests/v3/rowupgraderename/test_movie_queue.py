@@ -47,6 +47,13 @@ class MovieQueueTests(TestCase):
                      "Film.2026[无广告]"):
             self.check_queue(leaf + ".mkv", "processing")
 
+    def test_purpose_with_trailing_tags_never_reaches_the_queue(self):
+        for leaf in ("Film.2016.Sample.x264", "Film.Official.Trailer.English.1080p", "Movie.Promo.H264",
+                     "电影.广告.请勿删除", "Clip.Preview.Dubbed", "Film.Teaser.AV1", "Film.Ad.Do.Not.Delete"):
+            self.check_queue(leaf + ".mkv", "missing", size=300_000_000)
+        for leaf in ("The.Sample.Movie", "Ad.Astra", "Now.Playing.Here", "[www.unknown.test]Film.2016"):
+            self.check_queue(leaf + ".mkv", "processing", size=4_000_000_000)
+
     def test_disc_image_and_case(self):
         for suffix in ("iso", "ISO", "mkv", "MKV"):
             self.check_queue("【4KDIY中字】悲惨世界.Les.Miserables.2026.2160p.UHD.Blu-ray." + suffix, "processing")

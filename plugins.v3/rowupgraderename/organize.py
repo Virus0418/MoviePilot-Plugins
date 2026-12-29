@@ -10,7 +10,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 from app.sdk.config import settings
-from . import identity
+from . import _MOVIE_RULES_LOADED, identity
 from .journal import Journal
 from .protocol import PROTOCOL, compatible
 
@@ -705,10 +705,10 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         for field in ("manifest", "bytes"):
                             if batch.get(field) is not None and not _complete({field: batch[field]}, inventory, files, ids):
                                 return _mismatch() if moved else {"state": "missing"}
-                    # A newly eligible label is not permission to replay an old filtered ticket.
-                    if not moved and any(previously_excluded(Path(p)) for p, _ in files) and db.execute(
-                            """SELECT 1 FROM trace_events WHERE trace=? AND stage='selection'
-                               AND json_extract(body,'$.reason')='filtered' LIMIT 1""", (journal.trace,)).fetchone():
+                    # An unplanned old ticket has no durable selection record. For newly
+                    # eligible labels require ROW's original arrival after this ruleset loaded.
+                    if (not moved and not _MOVIE_RULES_LOADED < expires - 3600 <= now
+                            and any(previously_excluded(Path(p)) for p, _ in files)):
                         readonly = True
                         journal.blocked = "filtered"
             if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):

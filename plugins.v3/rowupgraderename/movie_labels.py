@@ -37,9 +37,28 @@ _PUBLISHER = re.compile(r"[\[【(]([^\]】)]*)[\]】)]")
 _SITE = re.compile(r"(?<![a-z0-9])www\.[a-z0-9-]+\.[a-z]{2,}(?=$|[\W_])", re.I)
 _ADDRESS = re.compile(r"(?:[a-z0-9-]+\.)+(?:com|net|org|xyz|top|vip|invalid|test|info|io|cn)")
 _EXTRA = re.compile(
-    rf"(?:^|[\W_])(?:{_CLIP}|extras?|bonus|ads?|{_AD})(?:视频)?\d*(?=[\W_]*(?:$|(?:19\d\d|20\d\d|\d{{3,4}}p|[48]k|bluray|web-dl)\b))"
+    rf"(?:^|[\W_])(?:{_AD})(?:视频)?\d*(?=$|[\W_])"
     rf"|(?:{_ROLE})(?:视频)?\d*(?=$|[\W_])|^(?:{_ROLE}|{_AD})[\u4e00-\u9fff]*$|(?:{_AD})(?:视频)?\d*$"
     rf"|{_PROMOTION}|^(?:立即|免费|点击)(?:注册|领取|下载|解锁)|(?:^|[\W_])extras[\W_]|https?://")
+
+_PURPOSE = re.compile(rf"(?:^|[\W_])(?:{_CLIP}|extras?|bonus|ads?)(?:视频)?\d*(?=$|[\W_])")
+_RELEASE = re.compile(
+    r"(?:^|[\W_])(?:(?:19|20)\d\d|\d{3,4}[pi]|[48]k|u?hd|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|"
+    r"[hx][ ._-]?26[45]|hevc|av[1c]|vp[89]|xvid|hdr\d*|dts|aac|official)(?=$|[\W_])")
+_AFTER_ROLE = re.compile(
+    r"(?:(?:en|zh|ja|ko|fr|de|es|ru|it)|eng(?:lish)?|french|german|spanish|italian|russian|japanese|korean|chinese|"
+    r"mandarin|cantonese|dubbed|subbed|multi|双语|国语|中字|字幕|请?勿删(?:除)?|do[ ._-]+not[ ._-]+(?:delete|remove))(?=$|[\W_])")
+
+
+def _supplement(text):
+    # A role inside a title can be followed by another title word. A role
+    # after release metadata, or followed by language/format tags, stands alone.
+    for match in _PURPOSE.finditer(text):
+        tail = text[match.end():].lstrip(" ._-[]【】()")
+        if (not tail or _RELEASE.search(text, 0, match.start())
+                or _RELEASE.match(tail) or _AFTER_ROLE.match(tail)):
+            return True
+    return False
 
 
 def _publisher(match):
@@ -65,7 +84,7 @@ def role(path, lane):
     # Strip publisher notes only from the evidence, never the source or MP exclusion path.
     label = _SITE.sub(" ", _PUBLISHER.sub(_publisher, stem)).strip(" ._-")
     text = label.casefold()
-    if not text or _ADDRESS.fullmatch(text) or _EXTRA.search(text):
+    if not text or _ADDRESS.fullmatch(text) or _EXTRA.search(text) or _supplement(text):
         return "extra"
     if _SEGMENT.search(text):
         return "unknown"

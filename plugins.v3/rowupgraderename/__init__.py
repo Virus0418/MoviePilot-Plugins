@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from hashlib import blake2s
 from pathlib import PurePosixPath
 from threading import RLock, Timer
-from time import monotonic
+from time import monotonic, time
 
 from app.schemas.file import FileItem
 from app.schemas.types import ChainEventType, EventType
@@ -14,6 +14,8 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+# ROW timestamps use whole seconds. An arrival in this second can predate the upgrade.
+_MOVIE_RULES_LOADED = int(time())
 _DEFAULT_ROOT = "/下载/洗版"
 _MARKER = re.compile(r"(?: \[ROW\.[A-P]{14}\])+$")
 _LETTERS = str.maketrans("0123456789abcdef", "ABCDEFGHIJKLMNOP")
