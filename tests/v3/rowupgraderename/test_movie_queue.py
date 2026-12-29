@@ -89,6 +89,7 @@ class MovieQueueTests(TestCase):
             config = scope.enter_context(patch("app.chain.transfer.workflow.get_configured_system_config"))
             config.return_value.get.return_value = []
             TransferChain.__init__(real, runtime_context=ctx)
+            h.in_queue.side_effect = ctx.transfer_admission_repository.get_task_id_by_identity
             t.dispatch.side_effect = real.do_transfer
             result = h.send(movie_files=[])
             if state == "processing":

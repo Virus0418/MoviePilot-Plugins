@@ -1,5 +1,7 @@
 """Mixed 115 releases, with MP's real parser, handoff, receipts and CMS settlement."""
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace as NS
 from unittest import TestCase, mock
 import test_receipts as fixture
@@ -15,6 +17,14 @@ class AdmissionTests(TestCase):
         self.c, self.h = self.f.c, self.f.h
         self.dispatch = self.patch("app.chain.transfer.facade.TransferChain").return_value.do_transfer
         self.dispatch.return_value = (True, "ok")
+        self.queued = set()
+        def admit(**kwargs):
+            if self.dispatch.return_value[0]:
+                self.queued.add(kwargs["fileitem"].path)
+            return self.dispatch.return_value
+        self.dispatch.side_effect = admit
+        self.h.in_queue.side_effect = lambda storage, src_path: (
+            "queued" if src_path in self.queued and not self.c.history(src_path, storage) else None)
         self.chain = self.patch("app.chain.media.MediaChain").return_value
         self.chain.recognize_by_meta.return_value = None
         self.real = []
@@ -158,9 +168,101 @@ class AdmissionTests(TestCase):
         self.add("Spider.Man.2004.2160p", 12000)
         self.c.restart()
         self.h.payload.update(mode="observe")
-        self.assertEqual(self.h.send()["state"], "processing")
+        self.assertEqual(self.h.send(), {"state": "missing", "dispatch": "not_sent"})
         self.c.succeed(self.real)
         self.assertEqual(self.h.send()["state"], "done")
+        self.dispatch.assert_not_called()
+
+    def retry_fixture(self):
+        self.package()
+        self.assertEqual(self.h.send()["state"], "missing")
+        video = self.add("Anonymous", 12000)
+        now = self.f.now
+        self.h.payload.update(mode="observe", submitted=now-300, expires=now+3400,
+                              retry_since=now-180, movie_files=[])
+        self.database = self.h.plugin.get_data_path() / "organize.sqlite3"
+        return [[video.fileid, "Films/Anonymous.mkv"]]
+
+    def test_only_explicit_retry_admits_once_after_restart_and_restore(self):
+        files = self.retry_fixture()
+        for _ in range(2):
+            offer = self.h.send()
+            self.assertEqual((offer["movie_files"], offer["retryable"]), (files, True))
+        self.dispatch.assert_not_called()
+        self.h.payload.update(mode="retry", movie_files=files)
+        self.assertEqual(self.h.send()["dispatch"], "accepted")
+        self.c.restart()
+        self.assertEqual(self.h.send()["dispatch"], "accepted")
+        folder = self.database.parent / "restored"
+        folder.mkdir()
+        with closing(sqlite3.connect(self.database)) as original, closing(sqlite3.connect(folder / self.database.name)) as dest:
+            original.backup(dest)
+            self.assertEqual(dest.execute("SELECT attempts,outcome,retry FROM dispatch_facts").fetchall(),
+                             [(1, "accepted", 1)])
+        self.h.plugin.get_data_path = lambda: folder
+        self.assertEqual(self.h.send()["dispatch"], "accepted")
+        self.dispatch.assert_called_once()
+
+    def test_retry_requires_live_single_source_and_complete_reads(self):
+        files = self.retry_fixture()
+        self.assertEqual(self.h.send(retry_since=self.f.now)["state"], "uncertain")
+        self.assertEqual(self.h.send(expires=self.f.now)["state"], "uncertain")
+        self.assertEqual(self.h.send(batch=group([self.c.key, "b"*64]))["state"], "uncertain")
+        self.assertEqual(self.h.send(mode="retry", movie_files=[["789", files[0][1]]])["state"], "scope")
+        self.h.records.get_by_src.side_effect = RuntimeError()
+        self.assertEqual(self.h.send()["state"], "unavailable")
+        self.h.records.get_by_src.side_effect = lambda *a, **kw: NS(src_fileitem={"fileid":"999"})
+        self.assertEqual(self.h.send(mode="retry", movie_files=files)["state"], "missing")
+        self.h.records.get_by_src.side_effect = None
+        self.h.records.get_by_src.return_value = None
+        self.visible.clear()
+        self.assertEqual(self.h.send(mode="retry", movie_files=files)["state"], "missing")
+        self.h.plugin.get_data_path = lambda: self.database.parent / "absent"
+        self.assertEqual(self.h.send()["state"], "uncertain")
+        self.dispatch.assert_not_called()
+
+    def test_late_queue_or_history_beats_retry(self):
+        files = self.retry_fixture()
+        self.assertTrue(self.h.send()["retryable"])
+        self.h.in_queue.side_effect = lambda **kw: "queued"
+        self.assertEqual(self.h.send(mode="retry", movie_files=files)["dispatch"], "pending")
+        self.c.succeed(self.real)
+        self.assertEqual(self.h.send()["state"], "done")
+        self.dispatch.assert_not_called()
+
+    def test_unknown_or_declined_retry_cannot_be_replayed(self):
+        files = self.retry_fixture()
+        self.h.payload.update(mode="retry", movie_files=files)
+        self.dispatch.side_effect = TimeoutError()
+        self.assertEqual(self.h.send()["state"], "unavailable")
+        self.c.restart()
+        self.assertEqual(self.h.send()["dispatch"], "unknown")
+        self.assertEqual(self.h.send(mode="submit")["state"], "unavailable")
+        self.dispatch.assert_called_once()
+
+    def test_success_without_mp_queue_evidence_is_unknown(self):
+        files = self.retry_fixture()
+        self.dispatch.side_effect = None
+        reply = self.h.send(mode="retry", movie_files=files)
+        self.assertEqual((reply["state"], reply["dispatch"]), ("unavailable", "unknown"))
+        self.dispatch.assert_called_once()
+
+    def test_declined_retry_keeps_claim(self):
+        files = self.retry_fixture()
+        self.dispatch.return_value = (False, "declined")
+        for _ in range(2):
+            self.assertEqual(self.h.send(mode="retry", movie_files=files)["dispatch"], "declined")
+        self.dispatch.assert_called_once()
+
+    def test_interrupted_claim_or_partial_ledger_never_retries(self):
+        files = self.retry_fixture()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO sent VALUES(?,?)", (self.c.key, files[0][0]))
+        self.assertEqual(self.h.send()["dispatch"], "unknown")
+        self.assertEqual(self.h.send(mode="retry", movie_files=files)["dispatch"], "unknown")
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("DROP TABLE sent")
+        self.assertEqual(self.h.send()["state"], "uncertain")
         self.dispatch.assert_not_called()
 
     def test_wash_preserves_two_discs_only_when_unambiguous(self):

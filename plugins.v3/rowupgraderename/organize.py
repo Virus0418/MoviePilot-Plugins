@@ -243,6 +243,9 @@ def _tables(db):
         CREATE TABLE IF NOT EXISTS media_sizes (id TEXT PRIMARY KEY, peak INTEGER);
         CREATE TABLE IF NOT EXISTS sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
         CREATE INDEX IF NOT EXISTS sent_fid ON sent(fid);
+        CREATE TABLE IF NOT EXISTS dispatch_facts (
+            id TEXT, fid TEXT, attempts INTEGER, started INTEGER, outcome TEXT, retry INTEGER,
+            PRIMARY KEY(id,fid));
         CREATE TABLE IF NOT EXISTS progress (
             id TEXT PRIMARY KEY, position INTEGER, evidence TEXT);
         CREATE TABLE IF NOT EXISTS deferred (
@@ -258,12 +261,27 @@ def _save_plan(db, key, request, files, now):
     # cannot recreate a forgotten job when both queue and history are empty.
     with db:
         db.execute("INSERT OR IGNORE INTO retired SELECT id FROM jobs WHERE created<?", (now - 30*86400,))
-        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures"):
+        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures", "dispatch_facts"):
             db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM retired)")
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
 
-def _dispatch(db, host, plugin, wash, key, path, fid, expires, media):
+def _retry_clear(db, host, key, path, fid):
+    """A missing plan is meaningful only alongside an intact ledger and MP reads."""
+    if db.execute("""SELECT 1 FROM sent WHERE id=? OR fid=?
+                     UNION ALL SELECT 1 FROM deferred WHERE id=? OR fid=?
+                     UNION ALL SELECT 1 FROM dispatch_facts WHERE id=? OR fid=?
+                     UNION ALL SELECT 1 FROM progress WHERE id=?
+                     UNION ALL SELECT 1 FROM failures WHERE id=? OR fid=?
+                     UNION ALL SELECT 1 FROM media_sizes WHERE id=?
+                     UNION ALL SELECT 1 FROM receipt_scope WHERE id=?
+                     UNION ALL SELECT 1 FROM source_moves WHERE fid=? LIMIT 1""",
+                  (key, fid, key, fid, key, fid, key, key, fid, key, key, fid)).fetchone():
+        return False
+    return not host.history.get_by_src(path, storage="u115") and not host.pending(path)
+
+
+def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry=False):
     later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
     if later and time.time() < later[0]:
         return
@@ -274,6 +292,8 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media):
     with plugin._lock:
         if not plugin._bridge or plugin._root != wash or time.time() >= expires:
             return
+    if retry and (host.history.get_by_src(path, storage="u115") or host.pending(path)):
+        return
     # Unknown outcomes (crash/exception) retain the claim. An explicit False
     # from the dispatcher did not admit this call. Recheck identity, queue and
     # history after MP's path-only 10 second TTL before trying again.
@@ -281,19 +301,38 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media):
         inserted = db.execute("""INSERT OR IGNORE INTO sent SELECT ?,?
                                 WHERE NOT EXISTS (SELECT 1 FROM sent WHERE fid=?)""",
                               (key, fid, fid)).rowcount
-    if inserted and (identity.dispatch(current, media) if media else host.dispatch(current)) is False:
+        if inserted and media:
+            db.execute("""INSERT INTO dispatch_facts VALUES(?,?,1,?,'reserved',?)
+                          ON CONFLICT(id,fid) DO UPDATE SET attempts=attempts+1,
+                          started=excluded.started, outcome='reserved'""", (key, fid, int(time.time()), int(retry)))
+    if not inserted:
+        return
+    outcome = "unknown"
+    try:
+        ok = identity.dispatch(current, media) if media else host.dispatch(current)
+        # MP can also return True after skipping a duplicate. Only the
+        # admission repository can confirm that this source entered the queue.
+        if ok is False:
+            outcome = "declined"
+        elif ok is True and media and media["kind"] == "movie" and host.pending(path):
+            outcome = "accepted"
+    finally:
         with db:
-            db.execute("DELETE FROM sent WHERE id=? AND fid=?", (key, fid))
-            db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
+            if media:
+                db.execute("UPDATE dispatch_facts SET outcome=? WHERE id=? AND fid=?", (outcome, key, fid))
+            if outcome == "declined" and not retry:
+                db.execute("DELETE FROM sent WHERE id=? AND fid=?", (key, fid))
+                db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False, media=None):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, cms=False, readonly=False, media=None, retry=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
     deadline = time.monotonic() + 5
     previous = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
     failed = previous.copy()
+    pending = False
     for offset in range(len(files)):
         i = (start + offset) % len(files)
         path, fid = files[i]
@@ -309,13 +348,15 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
                 failed.add(fid)
         elif cms and result and host.finished_failure(path, result):
             failed.add(fid)
-        elif not host.pending(path):
+        elif host.pending(path):
+            pending = True
+        else:
             if result:
                 failed.add(fid)
             elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
-                _dispatch(db, host, plugin, wash, key, path, fid, expires, media)
+                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry)
         if time.monotonic() >= deadline:
             break
     with db:
@@ -327,7 +368,16 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
     segments = {mark: span for mark, span in markers.items() if span}
     complete, total = len(evidence), len(files)
     state = "done" if complete == total else "failed" if failed and len(failed) + complete == total else "processing"
-    return {"state": state, "markers": list(markers), "total": total, "completed": complete,
+    dispatch = {}
+    if media and media["kind"] == "movie" and state == "processing" and not complete:
+        outcomes = {row[0] for row in db.execute("SELECT outcome FROM dispatch_facts WHERE id=?", (key,))}
+        status = ("accepted" if "accepted" in outcomes else "pending" if pending else
+                  "unknown" if outcomes & {"reserved", "unknown"} else "declined" if "declined" in outcomes else
+                  "unknown" if claimed else "not_sent")
+        dispatch["dispatch"] = status
+        if status not in ("pending", "accepted"):
+            state = "missing" if status == "not_sent" else "unavailable"
+    return {"state": state, "markers": list(markers), "total": total, "completed": complete, **dispatch,
             **({"segments": segments} if segments else {})}
 
 
@@ -390,7 +440,20 @@ def handoff(plugin, payload, version):
                     or media and "numbering" in media and not set(episodes).issubset(media["numbering"]["episodes"])):
                 return {"state": "scope"}
         readonly = mode == "observe" and modern
-        if (mode not in ("legacy", "submit", "advance") and not readonly
+        retry = mode == "retry"
+        checking = retry or (readonly and "retry_since" in payload)
+        if checking:
+            since = payload.get("retry_since")
+            batch = payload.get("batch")
+            if (not modern or not media or media["kind"] != "movie" or len(ids) != 1
+                    or type(since) is not int or type(expires) is not int
+                    or not submitted <= expires - 3600 <= since <= now - 120 or now >= expires
+                    or not isinstance(batch, dict) or batch.get("count") != 1
+                    or batch.get("digest") != sha256(key.encode()).hexdigest()
+                    or not isinstance(payload.get("movie_files"), list)
+                    or len(payload["movie_files"]) != int(retry)):
+                return {"state": "uncertain"}
+        if (mode not in ("legacy", "submit", "advance", "retry") and not readonly
                 or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly else 0)
                 or expires > now + 3660):
             return {"state": "uncertain"}
@@ -401,7 +464,15 @@ def handoff(plugin, payload, version):
                 return {"state": "scope"}
             binding.extend([media, payload["parent"]])
         request = json.dumps(binding, sort_keys=True)
-        with closing(sqlite3.connect(plugin.get_data_path() / "organize.sqlite3", timeout=2)) as db:
+        database = plugin.get_data_path() / "organize.sqlite3"
+        if checking and not database.is_file():
+            return {"state": "uncertain"}
+        with closing(sqlite3.connect(database, timeout=2)) as db:
+            if checking:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"jobs", "sent", "retired", "rejected", "progress", "failures", "deferred",
+                        "receipt_scope", "source_moves", "media_sizes"} <= tables:
+                    return {"state": "uncertain"}
             _tables(db)
             denial = db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
             if denial:
@@ -411,6 +482,8 @@ def handoff(plugin, payload, version):
                     return dict(state="rejected", reason=denial[1], protocol=3, key=key, media=media)
                 return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
+            if retry and row:
+                readonly = True
             if row and row[0] != request:
                 return {"state": "scope"}
             if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
@@ -454,10 +527,22 @@ def handoff(plugin, payload, version):
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
-                if payload["movie_files"] == []:
+                if checking and len(files) == 1 and _retry_clear(db, host, key, *files[0]):
+                    if readonly:
+                        return dict(state="sources", key=key, protocol=3, media=media,
+                                    movie_files=sources, retryable=True)
+                elif retry:
+                    readonly = True
+                if payload["movie_files"] == [] and not readonly:
                     return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
-                if payload["movie_files"] != sources:
+                if (retry or not readonly) and payload["movie_files"] != sources:
                     return {"state": "scope"}
+            if (readonly and not row and media and media["kind"] == "movie" and not moved
+                    and not any(host.result(p, fid) or host.pending(p) for p, fid in files)):
+                # A read-only poll cannot create a dispatchable plan.
+                return {"state": "missing", "dispatch": "unknown" if checking else "not_sent"}
+            if retry and moved:
+                readonly = True
             if refresh:
                 if not row:
                     _save_plan(db, key, request, files, now)
@@ -476,7 +561,7 @@ def handoff(plugin, payload, version):
                 sync = register(db, payload, cms, wash, files, observed, not row, expires,
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
-                              cms=bool(cms), readonly=readonly, media=media)
+                              cms=bool(cms), readonly=readonly, media=media, retry=retry)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
