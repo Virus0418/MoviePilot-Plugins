@@ -225,7 +225,11 @@ class AdmissionTests(TestCase):
         files = self.retry_fixture()
         self.assertTrue(self.h.send()["retryable"])
         self.h.in_queue.side_effect = lambda **kw: "queued"
+        self.h.records.get_by_src.reset_mock()
+        self.h.in_queue.reset_mock()
         self.assertEqual(self.h.send(mode="retry", movie_files=files)["dispatch"], "pending")
+        self.h.records.get_by_src.assert_called_once()
+        self.h.in_queue.assert_called_once()
         self.c.succeed(self.real)
         self.assertEqual(self.h.send()["state"], "done")
         self.dispatch.assert_not_called()

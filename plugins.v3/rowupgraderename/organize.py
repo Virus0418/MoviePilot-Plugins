@@ -272,7 +272,7 @@ def _save_plan(db, key, request, files, now):
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
 
-def _retry_block(db, host, key, path, fid):
+def _retry_block(db, key, fid, history, pending):
     """A missing plan is meaningful only alongside an intact ledger and MP reads."""
     if db.execute("""SELECT 1 FROM sent WHERE id=? OR fid=?
                      UNION ALL SELECT 1 FROM deferred WHERE id=? OR fid=?
@@ -284,9 +284,9 @@ def _retry_block(db, host, key, path, fid):
                      UNION ALL SELECT 1 FROM source_moves WHERE fid=? LIMIT 1""",
                   (key, fid, key, fid, key, fid, key, key, fid, key, key, fid)).fetchone():
         return "prior_claim"
-    if host.history.get_by_src(path, storage="u115"):
+    if history:
         return "prior_history"
-    if host.pending(path):
+    if pending:
         return "in_queue"
     return None
 
@@ -335,7 +335,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
                 db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, cms=False, readonly=False, media=None, retry=False):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -349,7 +349,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
         if fid in evidence:
             continue
         failed.discard(fid)
-        result = moved.get(fid) or host.result(path, fid)
+        result = observed_status[fid][0] if fid in observed_status else moved.get(fid) or host.result(path, fid)
         if result and result.status:
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
             if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
@@ -360,7 +360,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
                 failed.add(fid)
         elif cms and result and host.finished_failure(path, result):
             failed.add(fid)
-        elif host.pending(path):
+        elif (observed_status[fid][1] if fid in observed_status else host.pending(path)):
             pending = True
         else:
             if result:
@@ -556,12 +556,24 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 files, moved = plan
             if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):
                 return {"state": "scope"}
-            if media and media["kind"] == "movie" and not row and not moved and "movie_files" in payload:
+            # Reuse MP reads only within this single observation. A later retry
+            # checks again, as do native admission and the post-call proof.
+            observed_status = {}
+            if movie and not row and not moved and (readonly or checking):
+                for source, fid in files:
+                    history = host.history.get_by_src(source, storage="u115")
+                    if history and str((history.src_fileitem or {}).get("fileid")) != fid:
+                        journal.blocked = "prior_history"
+                        return {"state": "missing", "dispatch": "unknown"}
+                    queued = None if history and history.status else host.pending(source)
+                    observed_status[fid] = (history, queued)
+            if movie and not row and not moved and "movie_files" in payload:
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
                 if checking:
-                    journal.blocked = _retry_block(db, host, key, *files[0]) if len(files) == 1 else "no_clearance"
+                    fid = files[0][1]
+                    journal.blocked = _retry_block(db, key, fid, *observed_status[fid]) if len(files) == 1 else "no_clearance"
                     if journal.blocked:
                         readonly = True
                     elif readonly:
@@ -571,8 +583,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
                 if (retry or not readonly) and payload["movie_files"] != sources:
                     return {"state": "scope"}
-            if (readonly and not row and media and media["kind"] == "movie" and not moved
-                    and not any(host.result(p, fid) or host.pending(p) for p, fid in files)):
+            if readonly and observed_status and not any(result or queued for result, queued in observed_status.values()):
                 # A read-only poll cannot create a dispatchable plan.
                 return {"state": "missing", "dispatch": "unknown" if checking else "not_sent"}
             if checking and moved:
@@ -596,7 +607,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 sync = register(db, payload, cms, wash, files, observed, not row, expires,
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
-                              journal=journal, cms=bool(cms), readonly=readonly, media=media, retry=retry)
+                              journal=journal, observed_status=observed_status if readonly else {},
+                              cms=bool(cms), readonly=readonly, media=media, retry=retry)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
