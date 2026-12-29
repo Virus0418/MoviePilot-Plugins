@@ -123,7 +123,7 @@ def _moved(host, root, ids, directories=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, reasons=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None):
     root = Path(folder.path)
     pending, files, visited = [(folder, root, 0)], [], set()
     candidates = []
@@ -150,7 +150,9 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     or path.is_relative_to(wash) != upgrade):
                 return "scope"
             if admission and admission[2]["kind"] == "movie":
-                if fid in identifiers:
+                parent_id = getattr(item, "parent_fileid", None)
+                if (fid in identifiers or identity.lane(path.relative_to(root))
+                        or parent_id and str(parent_id) != str(parent.fileid)):
                     return "scope"
                 identifiers.add(fid)
             if depth == 0:
@@ -179,10 +181,7 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     files.append([str(path), fid])
     if admission:
         from .admission import select
-        # Folders may still be receiving siblings. Only a single, directly
-        # requested file with a stable ID can prove a terminal mismatch.
-        direct = len(selected) == 1 and len(candidates) == 1 and str(candidates[0].fileid) in selected
-        files.extend(select(*admission, candidates, known, reasons=reasons if direct and not known else None))
+        files.extend(select(*admission, candidates, known))
     moved = {}
     missing = selected - found - {fid for _, fid in known}
     if receipt:
@@ -204,6 +203,9 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
             observed.extend((fid, row.src, (row.src_fileitem or {}).get("size")) for fid, row in direct.items())
         if missing - moved.keys():
             return "missing"
+    # A moved feature must not make a remaining sibling the new sole candidate.
+    if admission and admission[2]["kind"] == "movie" and moved:
+        files = [[path, fid] for path, fid in files if fid in moved]
     if receipt and any(not any(Path(path).is_relative_to(base) for path, _ in [*files, *known])
                        for base in directories.values()):
         return "missing"
@@ -441,21 +443,21 @@ def handoff(plugin, payload, version):
             files = known
             refresh = not detached and (not row or set(ids) != {fid for _, fid in known})
             if refresh:
-                reasons = []
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
-                             (db, key, media) if media else None, reasons)
-                if plan == "missing" and not row and reasons and payload.get("explain") is True and not readonly:
-                    # Retire the ticket atomically, including for downgraded readers.
-                    with db:
-                        db.execute("INSERT INTO rejected VALUES(?,?,?)",
-                                   (key, sha256(request.encode()).hexdigest(), reasons[0]))
-                        db.execute("INSERT INTO retired VALUES(?)", (key,))
-                    return dict(state="rejected", reason=reasons[0], protocol=3, key=key, media=media)
+                             (db, key, media) if media else None)
                 if isinstance(plan, str):
                     return {"state": plan}
                 files, moved = plan
             if media and any(identity.source_conflict(path, media) for path, _ in files):
                 return {"state": "scope"}
+            if media and media["kind"] == "movie" and not row and not moved and "movie_files" in payload:
+                # A top-level 115 ID may be a folder. Bind ROW's confirmation
+                # to the exact leaves found again under this lane, never a path supplied by ROW.
+                sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
+                if payload["movie_files"] == []:
+                    return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
+                if payload["movie_files"] != sources:
+                    return {"state": "scope"}
             if refresh:
                 if not row:
                     _save_plan(db, key, request, files, now)

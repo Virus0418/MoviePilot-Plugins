@@ -97,154 +97,82 @@ class AdmissionTests(TestCase):
         self.c.restart()
         self.finish()
 
-    def sequel(self, title="Spider-Man 2", year="2004", base="Spider-Man", previous="2002"):
-        self.target.title = self.target.original_title = title
-        self.target.year = year
-        self.chain.recognize_by_meta.return_value = NS(
-            type=self.kind, media_id="1", media_source=MediaSource.TMDB,
-            original_title=base, year=previous)
-
-    def test_cached_prequel_and_ads_resume_on_active_retry(self):
+    def test_movie_never_calls_title_recognition_or_parser(self):
         self.package()
-        self.sequel()
-        self.add("Spider.Man.2004.2160p.UHD.BluRay.x265.10bit.HDR10.Atmos.TrueHD.7.1-NukeHD", 20000)
-        self.add("Spider.Man.2004.广告", 2000, False)
-        self.add("Spider.Man.2004.1080p", 10, False)
-        self.add("Spider.Man.2002", 14000, False)
-        self.add("扫码领福利", 20, False)
-        self.add("Spider.Man.3.2004", 12000, False)
-        self.add("Spider.Man.2004.{tmdb-999}", 15000, False)
-        self.c.restart()
-        self.assertEqual(self.h.send()["total"], 1)
+        self.chain.recognize_media.side_effect = AssertionError
+        self.chain.recognize_by_meta.side_effect = AssertionError
+        self.patch("app.plugins.rowupgraderename.admission.MetaInfo").side_effect = AssertionError
+        self.patch("app.plugins.rowupgraderename.admission.MetaInfoPath").side_effect = AssertionError
+        self.add("I.Other.Name.KOREAN.1080p", 20000)
+        for extra in ("广告", "扫码领福利", "推广视频", "领券", "宣传片", "赞助商", "www.spam.xyz",
+                      "Sample01", "Trailer", "预告片", "花絮", "Bonus", "Featurette", "1080p"):
+            self.add(extra, 30000, False)
         self.assertEqual(self.h.send()["total"], 1)
         self.finish()
-        self.assertEqual(self.h.send()["cms"], "accepted")
-        self.c.notify.assert_called_once()
 
-    def test_other_series_and_multiple_versions_in_wash(self):
+    def test_multiple_movies_or_encodes_are_not_ranked_by_size(self):
         self.package(upgrade=True)
-        self.sequel("The Equalizer 2", "2018", "The Equalizer", "2014")
-        self.add("The.Equalizer.2018.2160p", 22000)
-        self.add("The.Equalizer.2.2018.1080p", 8000)
-        self.add("The.Equalizer.2014", 16000, False)
-        self.add("The.Equalizer.3.2018", 20000, False)
-        self.add("The.Equalizer.2018.Trailer", 1500, False)
-        self.add("The.Equalizer.2018.sample", 10, False)
-        self.h.send()
-        self.finish()
-
-    def test_only_explicit_direct_movie_conflicts_are_terminal_when_requested(self):
-        self.package()
-        self.target.year = "2017"
-        self.h.dispatcher.all_exts = None
-        lane = self.c.lookup[str(Path(self.pack.path).parent)]
-        movie = item(lane.path + "/The.Foreigner.2012.ISO", "555")
-        movie.size = 66000000000
-        self.c.lookup[movie.path] = movie
-        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [movie]
-        self.h.payload.update(ids=["555"], mode="submit")
+        self.add("The.Foreigner.2017.2160p", 22000, False)
+        second = self.add("The.Foreigner.2017.1080p", 8000, False)
         self.assertEqual(self.h.send()["state"], "missing")
-        response = self.h.send(explain=True)
-        self.assertEqual(response, dict(state="rejected", reason="movie_year", protocol=3,
-                                        key=self.h.payload["key"], media=self.media))
-        self.assertEqual(self.h.send(explain=True, ids=["556"])["state"], "scope")
-        self.dispatch.assert_not_called()
-
-    def test_direct_tmdb_conflict(self):
-        self.package()
-        self.target.year = "2017"
-        lane = self.c.lookup[str(Path(self.pack.path).parent)]
-        other = item(lane.path + "/The.Foreigner.2017.{tmdb-999}.mkv", "556")
-        other.size = 66000000000
-        self.c.lookup[other.path] = other
-        self.h.payload.update(ids=["556"], mode="submit")
-        self.h.storage.list_files.side_effect = lambda fileitem, recursion: [other]
-        self.assertEqual(self.h.send(explain=True).get("reason"), "movie_tmdb")
-        self.h.storage.list_files.side_effect = lambda fileitem, recursion: []
-        self.assertEqual(self.h.send(explain=True)["state"], "rejected")
-        self.dispatch.assert_not_called()
-
-    def test_same_title_different_year_and_explicit_id_cannot_borrow_target(self):
-        self.package()
-        self.target.year = "2017"
-        self.chain.recognize_by_meta.return_value = self.target
-        self.add("The.Foreigner.2003.1080p", 9000, False)
-        self.add("The.Foreigner.2017.{tmdb-999}", 12000, False)
-        self.add("The.Foreigner.2017", 16000)
-        self.h.send()
-        self.finish()
-
-    def test_ambiguous_series_cannot_override_native_id(self):
-        self.package()
-        self.sequel()
-        self.add("Spider.Man.2004", 14000, False)
-        self.add("Spider.Man.2160p", 14000, False)
-        self.add("Spider.Man.2003", 14000, False)
-        self.target.collection_id = 12
-        other = self.chain.recognize_by_meta.return_value
-        other.collection_id = 13
+        second.size = 1
         self.assertEqual(self.h.send()["state"], "missing")
-        other.collection_id = 12
-        other.year = "2004"
-        self.assertEqual(self.h.send()["state"], "missing")
-        other.year = "2002"
-        other.original_title = "Another Movie"
+        self.add("Other.Movie.2018", 14000, False)
         self.assertEqual(self.h.send()["state"], "missing")
         self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
 
-    def test_roman_sequel_and_missing_year_alias(self):
+    def test_source_review_requires_same_leaf_and_ignores_later_siblings(self):
         self.package()
-        self.sequel("Rocky II", "1979", "Rocky", "1976")
-        self.add("Rocky.1979.1080p", 12000)
-        self.add("Rocky.III.1979", 12000, False)
-        self.add("Rocky.3.1979", 12000, False)
-        self.add("Rocky.2160p", 12000, False)
-        self.add("Rocky.1976", 12000, False)
-        self.h.send()
-        self.finish()
-
-    def test_yearless_alias_and_explicit_edition_are_not_interchangeable(self):
-        self.package()
-        self.sequel()
-        self.target.names = ["Spider-Man"]
-        self.add("Spider.Man.2160p", 13000, False)
-        self.add("Spider.Man.2.2160p", 12000, False)
-        self.add("Spider.Man.2.2004.2160p", 12000)
-        self.h.send()
-        self.finish()
-
-    def test_first_movie_never_inherits_an_explicit_sequel_from_cache(self):
-        self.package()
-        self.target.year = "2017"
-        self.chain.recognize_by_meta.return_value = self.target
-        self.add("The.Foreigner.2.2017.1080p", 14000, False)
-        self.add("The.Foreigner.II.2017.1080p", 14000, False)
-        self.assertEqual(self.h.send()["state"], "missing")
+        video = self.add("Anonymous", 10000)
+        proposal = self.h.send(movie_files=[])
+        files = [[video.fileid, "Films/Anonymous.mkv"]]
+        self.assertEqual(proposal, dict(state="sources", protocol=3, key=self.c.key,
+                                       media=self.media, movie_files=files))
+        self.assertEqual(self.h.send(movie_files=[["999", files[0][1]]])["state"], "scope")
+        self.assertEqual(self.h.send(movie_files=[[video.fileid, "Films/Other.mkv"]])["state"], "scope")
+        other = self.add("Different", 8000, False)
+        self.assertEqual(self.h.send(movie_files=files)["state"], "missing")
         self.dispatch.assert_not_called()
-        self.c.notify.assert_not_called()
+        self.visible.remove(other)
+        self.assertEqual(self.h.send(movie_files=files)["state"], "processing")
+        self.visible[:] = [other]
+        self.c.restart()
+        self.finish()
 
-    def test_observe_after_missing_never_dispatches_a_newly_recognized_film(self):
+    def test_moved_history_does_not_promote_remaining_sibling(self):
         self.package()
-        self.sequel()
+        self.add("Another.File", 9000, False)
+        path = self.pack.path + "/Already.Moved.mkv"
+        history = NS(src=path, src_fileitem=dict(fileid="789", parent_fileid=self.pack.fileid),
+                     status=True, type=self.kind.value, media_id="34307", media_source="themoviedb",
+                     dest_fileitem={"path": "/library/Already.Moved.mkv"})
+        self.h.records.list_success_by_src.return_value = [history]
+        self.h.records.get_by_src.side_effect = lambda src, storage: history if src == path else None
+        self.assertEqual(self.h.send()["state"], "done")
+        self.dispatch.assert_not_called()
+
+    def test_observe_after_missing_only_claims_history(self):
+        self.package()
+        self.assertEqual(self.h.send()["state"], "missing")
         self.add("Spider.Man.2004.2160p", 12000)
-        self.chain.recognize_by_meta.return_value.year = "2004"
-        self.assertEqual(self.h.send()["state"], "missing")
-        self.chain.recognize_by_meta.return_value.year = "2002"
         self.c.restart()
         self.h.payload.update(mode="observe")
-        self.h.send()
+        self.assertEqual(self.h.send()["state"], "processing")
+        self.c.succeed(self.real)
+        self.assertEqual(self.h.send()["state"], "done")
         self.dispatch.assert_not_called()
-        self.c.notify.assert_not_called()
 
-    def test_wash_preserves_two_discs_and_native_alias(self):
+    def test_wash_preserves_two_discs_only_when_unambiguous(self):
         self.package(upgrade=True)
         self.add("The.Foreigner.2017.CD1",11000)
         self.add("The.Foreigner.2017.CD2",6000)
-        self.add("Alternative.Title.2017",2700)
+        other = self.add("Alternative.Title.2017",2700,False)
         self.add("领券",12,False)
-        self.chain.recognize_by_meta.side_effect=lambda meta,**kw: self.target if "Alternative" in meta.name else None
-        self.assertEqual(self.h.send()["total"],3)
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.dispatch.assert_not_called()
+        self.visible.remove(other)
+        self.assertEqual(self.h.send()["total"],2)
         self.finish()
 
     def test_unmatched_or_excluded_cd_cannot_ride_another_part(self):
@@ -266,16 +194,12 @@ class AdmissionTests(TestCase):
         self.h.send()
         self.finish()
 
-    def test_unavailable_target_and_native_mismatch(self):
+    def test_movie_rejects_conflicting_parent(self):
         self.package()
-        self.add("Other.Movie",12000,False)
-        self.chain.recognize_media.return_value=None
-        self.assertEqual(self.h.send()["state"],"unavailable")
-        self.chain.recognize_media.return_value=self.target
-        self.chain.recognize_by_meta.return_value=NS(type=self.kind,media_source=MediaSource.TMDB,media_id="1")
-        self.assertEqual(self.h.send()["state"],"missing")
+        video = self.add("Feature", 12000, False)
+        video.parent_fileid = "888"
+        self.assertEqual(self.h.send()["state"], "scope")
         self.dispatch.assert_not_called()
-        self.c.notify.assert_not_called()
 
     def test_full_season_in_parts_with_ads_and_short_episode(self):
         self.package(series=True,count=12)
@@ -308,33 +232,13 @@ class AdmissionTests(TestCase):
         self.h.send()
         self.finish()
 
-    def test_movie_title_containing_trailer_is_not_an_extra(self):
+    def test_only_clips_and_adverts_wait_for_a_feature(self):
         self.package()
-        self.target.original_title="Trailer Park"
-        self.add("Trailer.Park.2017",10)
-        self.h.send()
-        self.finish()
-
-    def test_small_video_has_to_stand_on_its_own(self):
-        self.package()
-        self.add("The.Foreigner.2017.2160p",21000)
-        self.add("The.Foreigner.2017.1080p",5000)
-        self.add("The.Foreigner.2017.领券",7,False)
-        self.add("不相干的影片",3000,False)
-        self.h.send()
-        self.finish()
-
-    def test_unavailable_recognition_never_commits_half_a_plan(self):
-        self.package()
-        self.add("The.Foreigner.2017",14000)
-        self.add("Short.Film.2017",30)
-        self.chain.recognize_by_meta.side_effect=TimeoutError
-        self.assertEqual(self.h.send()["state"],"unavailable")
+        for label in ("The.Foreigner.2017.Trailer", "Sample01", "Ad", "扫码领福利", "花絮", "宣传片"):
+            self.add(label, 2000, False)
+            self.assertEqual(self.h.send()["state"], "missing")
         self.dispatch.assert_not_called()
-        self.chain.recognize_by_meta.side_effect=None
-        self.chain.recognize_by_meta.return_value=self.target
-        self.h.send()
-        self.finish()
+        self.c.notify.assert_not_called()
 
     def test_mp_episode_range_and_short_numbered_file(self):
         self.package(series=True,count=3)
@@ -383,9 +287,19 @@ class AdmissionTests(TestCase):
             self.h.storage.list_files.side_effect = lambda fileitem, recursion: [video]
             self.h.storage.get_item.return_value = video
 
-        locate("2012")
-        self.assertEqual(self.h.send()["state"], "missing")
-        denied = self.h.send(explain=True)
+        # Simulate a terminal refusal already stored by version 1.6.2.
+        import json
+        from hashlib import sha256
+        from app.plugins.rowupgraderename.organize import _tables
+        payload = self.h.payload
+        binding = [payload["folder"], payload["ids"], payload["upgrade"], str(self.h.plugin._root),
+                   self.media, payload["parent"]]
+        digest = sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        with closing(sqlite3.connect(self.h.plugin.get_data_path() / "organize.sqlite3")) as db, db:
+            _tables(db)
+            db.execute("INSERT INTO rejected VALUES(?,?,?)", (payload["key"], digest, "movie_year"))
+            db.execute("INSERT INTO retired VALUES(?)", (payload["key"],))
+        denied = self.h.send(explain=True, movie_files=[])
         self.assertEqual(denied.get("reason"), "movie_year")
         locate("2017")
         self.c.restart()
@@ -412,7 +326,7 @@ class AdmissionTests(TestCase):
         self.assertEqual(self.h.send()["state"], "processing")
         self.dispatch.assert_called_once()
 
-    def test_all_imdb_ids_and_duplicate_source_types_are_checked(self):
+    def test_duplicate_source_types_are_rejected_before_review(self):
         self.package()
         self.target.imdb_id = "tt1111111"
         self.h.dispatcher.all_exts = None
@@ -425,5 +339,5 @@ class AdmissionTests(TestCase):
         self.h.payload.update(ids=["555"], mode="submit", explain=True)
         self.assertEqual(self.h.send()["state"], "scope")
         self.h.storage.list_files.side_effect = lambda fileitem, recursion: [video]
-        self.assertEqual(self.h.send().get("reason"), "movie_imdb")
+        self.assertEqual(self.h.send(movie_files=[])["state"], "sources")
         self.dispatch.assert_not_called()
