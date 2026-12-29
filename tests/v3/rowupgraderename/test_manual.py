@@ -288,6 +288,22 @@ class ManualMovie(TestCase):
         self.assertEqual(self.send()["state"], "unknown")
         self.t.dispatch.assert_called_once()
 
+    def test_no_event_offer_requires_consistent_trace_and_all_claim_tables(self):
+        self.source["pristine"] = True
+        offer = self.offer()
+        with closing(sqlite3.connect(self.t.database)) as db, db:
+            db.execute("DELETE FROM trace_events")
+        self.assertEqual(self.send()["state"], "source")
+        with closing(sqlite3.connect(self.t.database)) as db, db:
+            db.execute("DELETE FROM trace_tasks")
+        self.assertEqual(self.send(**offer)["state"], "changed")
+        self.assertEqual(self.send()["state"], "sources")
+        with closing(sqlite3.connect(self.t.database)) as db, db:
+            db.execute("DROP TABLE deferred")
+        self.assertEqual(self.send()["state"], "source")
+        self.t.dispatch.assert_not_called()
+        self.t.c.notify.assert_not_called()
+
     def test_repeated_rename_with_original_manifest_and_intercept(self):
         from test_cms_sync import manifest
         self.source.update(manifest=manifest([self.video]))

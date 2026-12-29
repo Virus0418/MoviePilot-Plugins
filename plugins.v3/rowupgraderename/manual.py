@@ -72,14 +72,17 @@ def inspect(db, database, plugin, host, wash, request, version, journal):
     if not job:
         events = [json.loads(body) for body, in db.execute(
             "SELECT body FROM trace_events WHERE trace=? ORDER BY seq", (trace,))]
-        if (not trace_work or not events) and request.get("pristine") is not True:
+        # An untouched ticket needs affirmative ROW evidence and an intact ledger.
+        # An orphaned trace or missing events on a known ticket cannot prove no dispatch.
+        if bool(trace_work) != bool(events) or (not events and request.get("pristine") is not True):
             return {"state": "source"}
         if any(e.get("attempts") != 0 or e.get("accepted") != 0 or e["state"] in
                 ("accepted", "pending", "failed", "done", "attempted", "declined") or e["reason"] in
                 ("history_mismatch", "mp_unavailable", "no_proof", "in_queue") for e in events):
             return {"state": "unknown"}
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not {"source_moves", "receipt_scope", "dispatch_facts", "sent", "progress", "failures"} <= tables:
+    if not {"source_moves", "receipt_scope", "dispatch_facts", "sent", "progress", "failures",
+            "deferred", "media_sizes"} <= tables:
         return {"state": "source"}
     organize._tables(db)
     last = db.execute("""SELECT grant,baseline,size,outcome,task FROM manual_attempts
@@ -169,7 +172,8 @@ def inspect(db, database, plugin, host, wash, request, version, journal):
                 if not job or not _complete({name: request[field]}, {**inventory, fid: (original, current.size)}, files, ids):
                     return {"state": "changed"}
     baseline = revision(prior)
-    stamp = sha256(json.dumps([binding, listing, baseline, last], sort_keys=True).encode()).hexdigest()
+    # A source offer backed by a trace cannot be reused after that trace disappears.
+    stamp = sha256(json.dumps([binding, listing, baseline, last, bool(trace_work)], sort_keys=True).encode()).hexdigest()
     if mode == "manual_check":
         return dict(state="sources", movie_files=selected, size=current.size, stamp=stamp,
                     retry=bool(job), previous=last[0] if last else None)
