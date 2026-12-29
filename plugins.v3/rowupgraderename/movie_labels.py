@@ -2,6 +2,8 @@
 import re
 from unicodedata import normalize
 
+from app.domain.metainfo import MetaInfo
+
 _CLIP = r"samples?|trailers?|teasers?|featurettes?|advertisements?|promos?|previews?"
 _ROLE = r"样片|预告片?|花絮|片段|特辑|番外|宣传片|特别篇|特典|片花|樣片|預告片?|宣傳片|试看|試看"
 _AD = r"广告片?|廣告片?|福利|推广|赞助商?"
@@ -11,7 +13,8 @@ _EXTRA_DIR = re.compile(
     rf"(?:{_CLIP}|extras|bonus|ads)[\W_]"
     rf"|[\W_]*(?:{_CLIP}|extras?|bonus|ads?|(?:{_AD})(?:视频)?|(?:{_ROLE}|{_PROMOTION})[\u4e00-\u9fff]*)"
     r"(?:[ ._-]*\d+)?[\W_]*$")
-_EXTRA_FILE = re.compile(
+# Retain the old signal only to keep previously filtered tickets observation-only.
+_LEGACY_EXTRA = re.compile(
     rf"(?<![a-z0-9])(?:{_CLIP}|extras|bonus|ads)\d*(?![a-z])|(?<![a-z0-9])(?:extra|ad)(?=[\W_]*(?:\d|$))"
     rf"|(?:{_ROLE}|(?:^|[\W_])(?:{_AD}))(?:视频)?\d*(?=$|[\W_])"
     rf"|^(?:{_ROLE}|{_AD})[\u4e00-\u9fff]*$|(?:{_AD})(?:视频)?\d*$"
@@ -30,15 +33,44 @@ _SEGMENT = re.compile(
     r"|[续續]篇|分[碟盘盤段]|[碟盘盤][ ._-]*[一二三四五六七八九十0-9]+")
 
 
-def main_video(path, lane, paired_label=None):
+_PUBLISHER = re.compile(r"[\[【(]([^\]】)]*)[\]】)]")
+_SITE = re.compile(r"(?<![a-z0-9])www\.[a-z0-9-]+\.[a-z]{2,}(?=$|[\W_])", re.I)
+_ADDRESS = re.compile(r"(?:[a-z0-9-]+\.)+(?:com|net|org|xyz|top|vip|invalid|test|info|io|cn)")
+_EXTRA = re.compile(
+    rf"(?:^|[\W_])(?:{_CLIP}|extras?|bonus|ads?|{_AD})(?:视频)?\d*(?=[\W_]*(?:$|(?:19\d\d|20\d\d|\d{{3,4}}p|[48]k|bluray|web-dl)\b))"
+    rf"|(?:{_ROLE})(?:视频)?\d*(?=$|[\W_])|^(?:{_ROLE}|{_AD})[\u4e00-\u9fff]*$|(?:{_AD})(?:视频)?\d*$"
+    rf"|{_PROMOTION}|^(?:立即|免费|点击)(?:注册|领取|下载|解锁)|(?:^|[\W_])extras[\W_]|https?://")
+
+
+def _publisher(match):
+    note = match[1].casefold()
+    return " " if re.search(rf"www\.|https?://|发布|{_PROMOTION}", note) or _ADDRESS.fullmatch(note) else match[0]
+
+
+def previously_excluded(path):
+    return _LEGACY_EXTRA.search(normalize("NFKC", path.stem).casefold())
+
+
+def role(path, lane):
     parts = path.parts
     if parts.count(lane) != 1:
-        return False
-    # A release can advertise extras or its publisher without being an extras folder.
+        return "unknown"
     for label in parts[parts.index(lane) + 1:-1]:
         text = normalize("NFKC", label).casefold()
-        if _EXTRA_DIR.match(text) or _SEGMENT.search(text):
-            return False
-    stem = normalize("NFKC", (paired_label or path.name).rsplit(".", 1)[0]).casefold()
-    return not (_SEGMENT.search(stem) or _EXTRA_FILE.search(stem)
-                or re.fullmatch(r"(?:\d{3,4}p|[48]k|hd|uhd)", stem))
+        if _SEGMENT.search(text):
+            return "unknown"
+        if _EXTRA_DIR.match(text):
+            return "extra"
+    stem = normalize("NFKC", path.stem)
+    # Strip publisher notes only from the evidence, never the source or MP exclusion path.
+    label = _SITE.sub(" ", _PUBLISHER.sub(_publisher, stem)).strip(" ._-")
+    text = label.casefold()
+    if not text or _ADDRESS.fullmatch(text) or _EXTRA.search(text):
+        return "extra"
+    if _SEGMENT.search(text):
+        return "unknown"
+    # MP can borrow a subject from a parent. Parse only the leaf; never match it to a title.
+    leaf = MetaInfo(title=label, force_video=True)
+    if any(c.isalpha() for name in (leaf.cn_name, leaf.en_name) if name for c in name):
+        return "feature"
+    return "unknown"

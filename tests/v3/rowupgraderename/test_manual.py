@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
 from time import time
-from unittest import TestCase
+from unittest import TestCase, mock
 from types import SimpleNamespace as NS
 
 import test_admission as fixture
@@ -32,6 +32,55 @@ class ManualMovie(TestCase):
         self.t.dispatch.assert_not_called()
         return dict(mode="manual_submit", size=result["size"], stamp=result["stamp"], movie_files=self.files,
                     until=int(time()) + 25, grant="a"*32)
+
+    def test_old_filtered_ticket_requires_one_new_click_without_renaming(self):
+        from test_cms_sync import manifest
+        self.t.visible.clear()
+        self.video = self.t.add(fixture.GANTZ, 9_160_000_000)
+        self.files = [[self.video.fileid, "Films/" + self.video.name]]
+        # Only the 5/5/0 totals and the video name were reported. All four siblings are synthetic.
+        for i, name in enumerate(("poster.jpg", "film.srt", "details.nfo", "Film.Sample.mkv")):
+            other = fixture.item(self.t.pack.path + "/" + name, str(850 + i))
+            other.size = 2_000_000
+            self.t.visible.append(other)
+        self.source.update(manifest=manifest(self.t.visible), download_bytes=sum(v.size for v in self.t.visible))
+        # Reproduce the old pre-plan filter without shipping the old implementation.
+        with mock.patch("app.plugins.rowupgraderename.admission.select", return_value=[]):
+            result = self.h.send(diagnostics=True)
+        event = result["diagnostics"][0]
+        self.assertEqual((event["reason"], event["candidates"], event["excluded"], event["selected"],
+                          event["attempts"], event["accepted"]), ("filtered", 5, 5, 0, 0, 0))
+        self.t.c.restart()
+        for mode, files in (("observe", []), ("retry", self.files), ("submit", [])):
+            reply = self.h.send(mode=mode, movie_files=files)
+            self.assertNotIn("retryable", reply)
+            self.assertEqual(reply.get("dispatch"), "not_sent")
+        offer = self.offer()
+        self.assertEqual(self.send(**offer)["dispatch"], "accepted")
+        self.assertNotIn("dispatch", self.send(**offer))
+        self.t.dispatch.assert_called_once()
+        self.assertEqual(self.t.dispatch.call_args.kwargs["fileitem"].path, self.video.path)
+        self.t.c.notify.assert_not_called()
+
+    def test_bundle_total_includes_attachments_and_is_still_exact(self):
+        from test_cms_sync import manifest
+        total = 9_600_000_000
+        sidecar = fixture.item(self.t.pack.path + "/artwork.zip", "860")
+        self.t.visible.append(sidecar)
+        for size in (7_000_000_000, 8_000_000_000, 9_160_000_000):
+            with self.subTest(size=size):
+                self.video.size, sidecar.size = size, total - size
+                digest = manifest(self.t.visible)
+                batch = dict(self.h.payload["batch"], bytes=total, manifest=digest)
+                self.assertEqual(self.h.send(batch=batch)["movie_files"], self.files)
+                self.assertEqual(self.send(download_bytes=total, manifest=digest)["size"], size)
+                sidecar.size -= 1
+                self.assertNotIn("movie_files", self.h.send(batch=batch))
+                self.assertEqual(self.send(download_bytes=total)["state"], "changed")
+                sidecar.size += 1
+                self.assertNotIn("movie_files", self.h.send(batch=dict(batch, manifest="0"*64)))
+                self.assertNotIn("movie_files", self.h.send(batch=dict(batch, bytes=total+1)))
+        self.t.dispatch.assert_not_called()
 
     def test_old_missing_no_plan_concurrent_and_restore(self):
         offer = self.offer()
