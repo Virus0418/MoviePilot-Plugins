@@ -123,11 +123,10 @@ _FEATURE_BYTES = 150_000_000
 
 
 def _movie(selection, entries, stats):
-    # Keep every unexplained rival, even when it cannot itself be submitted.
     contenders = []
     blocked = False
     discs = {}
-    largest_extra = 0
+    largest_extra = largest_small = 0
     for item in entries:
         path = Path(item.path)
         allowed = selection.permitted(item)
@@ -138,13 +137,15 @@ def _movie(selection, entries, stats):
         size = item.size
         if size is not None and 0 < size < 1024:
             continue  # A sub-KiB placeholder cannot carry a feature.
-        role = movie_labels.role(path, selection.media["lane"])
+        role = movie_labels.role(path, selection.media["lane"], sized=size is not None)
         if role == "extra" and size is not None:
-            largest_extra = max(largest_extra, size)
-            continue
-        # Size can be absent only in verified, read-only MP move history.
-        plausible = size is None or size >= _FEATURE_BYTES
-        if allowed and plausible and role == "feature":
+            if size >= _FEATURE_BYTES:
+                largest_extra = max(largest_extra, size)
+        elif role != "feature":
+            blocked = True
+        elif size is not None and size < _FEATURE_BYTES:
+            largest_small = max(largest_small, size)
+        elif allowed:
             contenders.append([item])
         else:
             blocked = True
@@ -153,19 +154,23 @@ def _movie(selection, entries, stats):
         group.sort(key=lambda part: part[0])
         complete = ([n for n, _, _ in group] == ["1", "2"]
                     and all(ok and (v.size is None or v.size >= _FEATURE_BYTES) for _, v, ok in group)
-                    and movie_labels.role(Path(stem + suffix), selection.media["lane"]) == "feature")
+                    and movie_labels.role(Path(stem + suffix), selection.media["lane"],
+                                          sized=all(v.size is not None for _, v, _ in group)) == "feature")
         if complete:
             contenders.append([v for _, v, _ in group])
         else:
             blocked = True
 
     selected = contenders[0] if len(contenders) == 1 and not blocked else []
-    # A feature-sized "sample" remains a rival unless both its role and
-    # the existing small-file comparison support treating it as an outlier.
-    if selected and largest_extra >= _FEATURE_BYTES and largest_extra * 20 >= sum(v.size or 0 for v in selected):
+    # Neither a small unmarked video nor a large marked extra is harmless
+    # without a clear size gap. Two feature-sized versions always compete.
+    rival = max(largest_small, largest_extra)
+    if selected and rival and rival * 20 >= sum(v.size or 0 for v in selected):
         selected = []
     if stats is not None:
         stats.update(excluded=stats["candidates"] - sum(map(len, contenders)), selected=len(selected))
+        if largest_small:
+            stats["small_rival"] = True
         if contenders and not selected:
             stats["ambiguous"] = True
     return [[item.path, str(item.fileid)] for item in selected]

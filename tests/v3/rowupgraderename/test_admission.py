@@ -134,8 +134,7 @@ class AdmissionTests(TestCase):
 
     def test_leaf_evidence_never_borrows_the_release_title(self):
         self.package(release="Film.2016.1080p")
-        for name in ("001", "123456", "1080p", "[www.unknown.invalid]001", "扫码领福利.2016.1080p",
-                     "www.unknown.invalid", "www.unknown.invalid.1080p", "offers.example.invalid",
+        for name in ("扫码领福利.2016.1080p", "www.unknown.invalid", "offers.example.invalid",
                      "Film.2016.Sample", "Film.CD1"):
             with self.subTest(name=name):
                 self.visible.clear()
@@ -166,7 +165,7 @@ class AdmissionTests(TestCase):
                     self.assertEqual(self.h.send(movie_files=[])["movie_files"], [[film.fileid, "Films/"+film.name]])
         for rival, size in (("Film.2160p", 8_000_000_000), ("Film.1080p", 700_000_000),
                             ("Film.Sample", 8_000_000_000), ("广告", 10_000_000_000),
-                            ("001", 7_000_000_000), ("Film.CD1", 6_000_000_000), ("Other", 20_000_000),
+                            ("001", 7_000_000_000), ("Film.CD1", 6_000_000_000), ("Other", 150_000_000),
                             ("Other", None), ("Other", 0)):
             with self.subTest(rival=rival, size=size):
                 reset_package()
@@ -178,7 +177,21 @@ class AdmissionTests(TestCase):
         self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
 
-    def test_relative_scale_only_supports_explicit_extras(self):
+    def test_size_gap_allows_an_unmarked_companion_but_not_a_second_version(self):
+        self.package()
+        film = self.add("Movie", 18_000_000_000)
+        companion = self.add("Other", 20_000_000, False)
+        for size, other, expected in ((18_000, 20, True), (9_000, 1, True), (400, 20, False),
+                                      (401, 20, True), (18_000, 150, False), (149, 1, False)):
+            with self.subTest(size=size, other=other):
+                film.size, companion.size = size * 1_000_000, other * 1_000_000
+                for _ in range(2):
+                    self.visible.reverse()
+                    result = self.h.send(movie_files=[])
+                    self.assertEqual(result.get("movie_files"), [[film.fileid, "Films/Movie.mkv"]] if expected else None)
+        self.dispatch.assert_not_called()
+
+    def test_feature_sized_rival_needs_explicit_purpose_and_a_size_gap(self):
         self.package()
         film = self.add(GANTZ, 9_160_000_000)
         clip = self.add("Movie.Sample", 400_000_000, False)
@@ -220,6 +233,7 @@ class AdmissionTests(TestCase):
         self.chain.recognize_media.side_effect = AssertionError
         self.chain.recognize_by_meta.side_effect = AssertionError
         self.patch("app.plugins.rowupgraderename.admission.MetaInfoPath").side_effect = AssertionError
+        self.patch("app.plugins.rowupgraderename.movie_labels.MetaInfo").side_effect = AssertionError
         self.add("I.Other.Name.KOREAN.1080p", 20_000_000_000)
         for extra in ("广告", "扫码领福利", "推广视频", "领券", "宣传片", "赞助商", "www.spam.xyz",
                       "Sample01", "Trailer", "预告片", "花絮", "Bonus", "Featurette", "1080p"):
@@ -326,6 +340,26 @@ class AdmissionTests(TestCase):
         self.assertTrue(offer["history_only"])
         self.assertNotIn("retryable", offer)
         self.assertEqual(offer["movie_files"], [["789", self.pack.name + "/Already.Moved.mkv"]])
+        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
+        self.f.expire()
+        self.c.notify.assert_called_once()
+        self.dispatch.assert_not_called()
+
+    def test_unnamed_moved_feature_requires_size_and_original_confirmation(self):
+        self.package()
+        path = self.pack.path + "/001.mkv"
+        row = NS(src=path, src_fileitem=dict(fileid="789", parent_fileid=self.pack.fileid),
+                 status=True, type=self.kind.value, media_id="34307", media_source="themoviedb",
+                 dest_fileitem={"path": "/library/Movie.mkv"})
+        self.h.records.list_success_by_src.return_value = [row]
+        self.h.records.get_by_src.side_effect = lambda src, storage: row if src == path else None
+        self.assertEqual(self.h.send(mode="observe", movie_files=[])["reason"], "history_mismatch")
+        row.src_fileitem["size"] = 15_000_000_000
+        self.add("Other", 20_000_000, False)
+        offer = self.h.send(mode="observe", movie_files=[])
+        self.assertTrue(offer["history_only"])
+        self.assertEqual(offer["movie_files"], [["789", "Films/001.mkv"]])
+        self.assertFalse(self.h.plugin._quiet)
         self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
         self.f.expire()
         self.c.notify.assert_called_once()
@@ -535,21 +569,27 @@ class AdmissionTests(TestCase):
 
     def test_newly_eligible_name_requires_arrival_after_load_even_without_diagnostics(self):
         self.package()
-        video = self.add(GANTZ, 9_160_000_000)
         now = self.f.now
         self.h.payload.update(submitted=now-300, expires=now+3400, movie_files=[])
-        files = [[video.fileid, "Films/" + video.name]]
         db_path = self.h.plugin.get_data_path() / "organize.sqlite3"
-        for loaded in (now-200, now-1):
-            with mock.patch("app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", loaded):
-                for mode, confirmed in (("submit", []), ("submit", files), ("retry", files), ("observe", [])):
-                    reply = self.h.send(mode=mode, movie_files=confirmed, retry_since=now-180)
-                    self.assertEqual(reply.get("dispatch"), "not_sent")
-                    self.assertNotIn("retryable", reply)
-                    with closing(sqlite3.connect(db_path)) as db, db:
-                        self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
-                        db.execute("DROP TABLE trace_events")
-                        db.execute("DROP TABLE trace_tasks")
+        for name, sibling in ((GANTZ, False), ("001", False), ("1080p", False), ("Movie", True)):
+            self.visible.clear()
+            video = self.add(name, 15_000_000_000)
+            if sibling:
+                self.add("Other", 20_000_000, False)
+            files = [[video.fileid, "Films/" + video.name]]
+            for loaded in (now-200, now-1):
+                with self.subTest(name=name, loaded=loaded), mock.patch(
+                        "app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", loaded):
+                    for mode, confirmed in (("submit", []), ("submit", files), ("retry", files), ("observe", [])):
+                        reply = self.h.send(mode=mode, movie_files=confirmed, retry_since=now-180)
+                        self.assertEqual(reply.get("dispatch"), "not_sent")
+                        self.assertNotIn("retryable", reply)
+                        self.assertNotIn("movie_files", reply)
+                        with closing(sqlite3.connect(db_path)) as db, db:
+                            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+                            db.execute("DROP TABLE trace_events")
+                            db.execute("DROP TABLE trace_tasks")
         self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
 

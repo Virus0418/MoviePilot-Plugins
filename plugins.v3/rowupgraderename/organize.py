@@ -708,7 +708,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     # An unplanned old ticket has no durable selection record. For newly
                     # eligible labels require ROW's original arrival after this ruleset loaded.
                     if (not moved and not _MOVIE_RULES_LOADED < expires - 3600 <= now
-                            and any(previously_excluded(Path(p)) for p, _ in files)):
+                            and (journal.selection.get("small_rival")
+                                 or any(previously_excluded(Path(p)) for p, _ in files))):
                         readonly = True
                         journal.blocked = "filtered"
             if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):

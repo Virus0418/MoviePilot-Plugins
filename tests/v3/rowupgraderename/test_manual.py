@@ -72,6 +72,22 @@ class ManualMovie(TestCase):
         self.assertEqual(self.t.dispatch.call_args.kwargs["fileitem"].path, self.video.path)
         self.t.c.notify.assert_not_called()
 
+    def test_manual_unnamed_feature_with_unmarked_companion_is_bound_once(self):
+        from test_cms_sync import manifest
+        self.t.visible.clear()
+        self.video = self.t.add("001", 15_000_000_000)
+        self.files = [[self.video.fileid, "Films/001.mkv"]]
+        small = self.t.add("Other", 20_000_000, False)
+        self.source.update(manifest=manifest(self.t.visible), download_bytes=self.video.size + small.size)
+        click = self.offer()
+        small.size += 1
+        self.assertEqual(self.send(**click)["state"], "changed")
+        small.size -= 1
+        self.assertEqual(self.send(**click)["dispatch"], "accepted")
+        self.assertNotIn("dispatch", self.send(**click))
+        self.t.dispatch.assert_called_once()
+        self.assertEqual(self.t.dispatch.call_args.kwargs["fileitem"].path, self.video.path)
+
     def test_bundle_total_includes_attachments_and_is_still_exact(self):
         from test_cms_sync import manifest
         total = 9_600_000_000
@@ -126,7 +142,9 @@ class ManualMovie(TestCase):
         self.assertEqual(self.send(**{**offer, "until": 1})["state"], "changed")
         self.video.size += 1
         self.assertEqual(self.send(**offer)["state"], "changed")
-        self.t.add("Another", 10000)
+        other = self.t.add("Another", 20_000_000)
+        self.assertEqual(self.send(**offer)["state"], "changed")
+        other.size = 700_000_000
         self.assertEqual(self.send(**offer)["state"], "multiple")
         self.t.dispatch.assert_not_called()
 
@@ -268,7 +286,7 @@ class ManualMovie(TestCase):
         new.fileid = "9876"
         self.assertEqual(self.send()["state"], "changed")
         new.fileid = self.video.fileid
-        extra = self.t.add("Other", 12000)
+        extra = self.t.add("Other", 700_000_000)
         self.assertEqual(self.send()["state"], "multiple")
         self.t.visible.remove(extra)
         retry = self.fresh("b")

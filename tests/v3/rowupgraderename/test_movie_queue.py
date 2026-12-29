@@ -54,6 +54,11 @@ class MovieQueueTests(TestCase):
         for leaf in ("The.Sample.Movie", "Ad.Astra", "Now.Playing.Here", "[www.unknown.test]Film.2016"):
             self.check_queue(leaf + ".mkv", "processing", size=4_000_000_000)
 
+    def test_numbered_and_format_only_features_need_no_parsed_title(self):
+        for label in ("001", "123456", "1080p", "2160p.HEVC", "[www.unknown.invalid]001",
+                      "www.unknown.invalid.1080p", "1917.2019.1080p"):
+            self.check_queue(label + ".mkv", "processing", parent="【www.example.test】Film", size=15_000_000_000)
+
     def test_disc_image_and_case(self):
         for suffix in ("iso", "ISO", "mkv", "MKV"):
             self.check_queue("【4KDIY中字】悲惨世界.Les.Miserables.2026.2160p.UHD.Blu-ray." + suffix, "processing")

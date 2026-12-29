@@ -66,11 +66,23 @@ def _publisher(match):
     return " " if re.search(rf"www\.|https?://|发布|{_PROMOTION}", note) or _ADDRESS.fullmatch(note) else match[0]
 
 
+def _label(stem):
+    return _SITE.sub(" ", _PUBLISHER.sub(_publisher, stem)).strip(" ._-")
+
+
+def _has_subject(label):
+    leaf = MetaInfo(title=label, force_video=True)
+    return any(c.isalpha() for name in (leaf.cn_name, leaf.en_name) if name for c in name)
+
+
 def previously_excluded(path):
-    return _LEGACY_EXTRA.search(normalize("NFKC", path.stem).casefold())
+    # Check the former rules only for tickets that might predate this plugin.
+    stem = normalize("NFKC", re.sub(r"[ ._-]cd[12]$", "", path.stem, flags=re.I))
+    return (_LEGACY_EXTRA.search(stem.casefold()) or re.fullmatch(r"\d{3,4}p|[48]k|u?hd", stem, re.I)
+            or not _has_subject(_label(stem)))
 
 
-def role(path, lane):
+def role(path, lane, *, sized):
     parts = path.parts
     if parts.count(lane) != 1:
         return "unknown"
@@ -82,14 +94,11 @@ def role(path, lane):
             return "extra"
     stem = normalize("NFKC", path.stem)
     # Strip publisher notes only from the evidence, never the source or MP exclusion path.
-    label = _SITE.sub(" ", _PUBLISHER.sub(_publisher, stem)).strip(" ._-")
+    label = _label(stem)
     text = label.casefold()
     if not text or _ADDRESS.fullmatch(text) or _EXTRA.search(text) or _supplement(text):
         return "extra"
     if _SEGMENT.search(text):
         return "unknown"
-    # MP can borrow a subject from a parent. Parse only the leaf; never match it to a title.
-    leaf = MetaInfo(title=label, force_video=True)
-    if any(c.isalpha() for name in (leaf.cn_name, leaf.en_name) if name for c in name):
-        return "feature"
-    return "unknown"
+    # Only old move histories can lack size. Keep their previous evidence requirement.
+    return "feature" if sized or _has_subject(label) else "unknown"
