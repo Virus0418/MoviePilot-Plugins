@@ -24,8 +24,8 @@ class IdentityTests(TestCase):
         self.entries = {x.path:x for x in (h.root,self.folder,self.video,h.src)}
         h.storage.get_file_item.side_effect=lambda storage,path:self.entries.get(str(path))
         h.storage.list_files.return_value=[self.video]
-        self.pre = dict(mode="prepare",protocol=3,media=self.media,folder="123",upgrade=True)
-        h.payload.update(parent="123",folder="222",media=self.media,protocol=3)
+        self.pre = dict(mode="prepare",protocol=4,media=self.media,folder="123",upgrade=True)
+        h.payload.update(parent="123",folder="222",media=self.media,protocol=4)
         mock = patch("app.chain.transfer.facade.TransferChain")
         self.call = mock.start().return_value.do_transfer
         self.addCleanup(mock.stop)

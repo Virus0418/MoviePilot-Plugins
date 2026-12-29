@@ -53,7 +53,7 @@ class AdmissionTests(TestCase):
         self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/Films"),"444",kind="dir")
         c.lookup.update({p.path:p for p in (lane,self.pack)})
         h.storage.list_files.side_effect=lambda fileitem,recursion: [self.pack] if fileitem==lane else self.visible
-        h.payload.update(parent=c.root.fileid,folder="333",ids=["444"],media=self.media,protocol=3,
+        h.payload.update(parent=c.root.fileid,folder="333",ids=["444"],media=self.media,protocol=4,
                          upgrade=upgrade,batch=group([c.key]))
         if series:
             h.payload.update(episodes=list(range(1,count+1)),season=season)
@@ -137,7 +137,7 @@ class AdmissionTests(TestCase):
         video = self.add("Anonymous", 10000)
         proposal = self.h.send(movie_files=[])
         files = [[video.fileid, "Films/Anonymous.mkv"]]
-        self.assertEqual(proposal, dict(state="sources", protocol=3, key=self.c.key,
+        self.assertEqual(proposal, dict(state="sources", protocol=4, key=self.c.key,
                                        media=self.media, movie_files=files))
         self.assertEqual(self.h.send(movie_files=[["999", files[0][1]]])["state"], "scope")
         self.assertEqual(self.h.send(movie_files=[[video.fileid, "Films/Other.mkv"]])["state"], "scope")
@@ -269,30 +269,59 @@ class AdmissionTests(TestCase):
         self.c.notify.assert_called_once()
         self.dispatch.assert_not_called()
 
-    def test_legacy_submit_checks_explicit_tags_by_bound_id_only(self):
+    def test_protocol_guards_all_movie_commands_before_reading_sources(self):
         self.package()
-        self.target.imdb_id = "tt1234567"
-        for index, label in enumerate(("Film.2024", "Film.{tmdb-99999}", "Film.tt9999999", "Film.2017.tt1234567")):
-            self.visible.clear()
-            video = self.add(label, 9000)
-            key = f"{index+1:064x}"
-            reply = self.h.send(key=key, batch=group([key]))
-            if index < 3:
-                self.assertEqual(reply["state"], "scope")
-                self.dispatch.assert_not_called()
-        self.dispatch.assert_called_once()
-        self.assertIs(self.dispatch.call_args.kwargs["mediainfo"], self.target)
-        self.assertEqual(self.dispatch.call_args.kwargs["fileitem"], video)
+        self.add("Film.2024", 9000)
+        for mode in ("submit", "observe", "advance", "retry", "prepare"):
+            for protocol in (None, 1, 2, 3, 5, "4", 4.0, True):
+                packet = dict(self.h.payload, mode=mode, protocol=protocol, movie_files=[])
+                if protocol is None:
+                    del packet["protocol"]
+                self.assertEqual(self.h.plugin.organize(packet), {"state": "incompatible", "protocol": 4})
+        for mode in ("submit", "observe", "advance", "retry"):
+            self.assertEqual(self.h.plugin.organize(dict(self.h.payload, mode=mode))["state"], "incompatible")
+        self.h.storage.list_files.assert_not_called()
+        self.chain.recognize_media.assert_not_called()
         self.chain.recognize_by_meta.assert_not_called()
+        self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
+
+    def test_pre_upgrade_movie_waits_for_its_own_confirmed_roster(self):
+        import json
+        from app.plugins.rowupgraderename import cms_sync, _version
+        self.package()
+        self.add("Other.Title.2015", 9000)
+        self.assertEqual(self.h.send()["state"], "processing")
+        self.dispatch.assert_called_once()
+        db_path = self.h.plugin.get_data_path() / "organize.sqlite3"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            binding, = db.execute("SELECT binding FROM cms_parts").fetchone()
+            fields = json.loads(binding)
+            fields[0] = cms_sync._binding(self.h.plugin._cms, self.h.plugin._root, previous=True)
+            db.execute("UPDATE cms_parts SET binding=?", (json.dumps(fields, sort_keys=True),))
+        self.c.restart()
+        self.c.succeed(self.real)
+        cms_sync.recover(self.h.plugin, _version)
+        self.assertFalse(self.h.plugin._quiet)
+        offer = self.h.send(mode="observe", movie_files=[])
+        self.assertTrue(offer["history_only"])
+        self.assertEqual(self.h.send(mode="observe", movie_files=[["999", "Fake.mkv"]])["state"], "uncertain")
+        self.c.notify.assert_not_called()
+        self.assertFalse(self.h.plugin._quiet)
+        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
+        self.f.expire()
+        self.c.restart()
+        self.assertEqual(self.h.send(mode="observe", movie_files=[])["cms"], "accepted")
+        self.c.notify.assert_called_once()
+        self.dispatch.assert_called_once()
 
     def test_observe_after_missing_only_claims_history(self):
         self.package()
         self.assertEqual(self.h.send()["state"], "missing")
-        self.add("Spider.Man.2004.2160p", 12000)
+        self.add("Different.Title.2017.2160p", 12000)
         self.c.restart()
         self.h.payload.update(mode="observe")
-        self.assertEqual(self.h.send(), {"state": "missing", "dispatch": "not_sent"})
+        self.assertEqual(self.h.send(), {"state": "missing", "dispatch": "not_sent", "protocol": 4})
         self.c.succeed(self.real)
         self.assertEqual(self.h.send()["state"], "done")
         self.dispatch.assert_not_called()

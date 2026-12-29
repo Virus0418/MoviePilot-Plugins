@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from app.sdk.config import settings
 from . import identity
 from .journal import Journal
+from .protocol import PROTOCOL, compatible
 
 _GUARD = Lock()
 _NUMBER = re.compile(r"[1-9][0-9]{0,19}")
@@ -339,7 +340,7 @@ def _same_source(row, path, fid):
             and getattr(row, "src", path) == path)
 
 
-def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal, target):
+def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal):
     later = db.execute("SELECT until FROM deferred WHERE id=? AND fid=?", (key, fid)).fetchone()
     if later and time.time() < later[0]:
         return
@@ -367,7 +368,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     try:
         journal.called += 1
         journal.started = int(time.time())
-        ok = identity.dispatch(current, media, target) if media else host.dispatch(current)
+        ok = identity.dispatch(current, media) if media else host.dispatch(current)
         # MP can also return True after skipping a duplicate. Only the
         # admission repository can confirm that this source entered the queue.
         if ok is False:
@@ -383,7 +384,7 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
                 db.execute("INSERT OR REPLACE INTO deferred VALUES(?,?,?)", (key, fid, int(time.time()) + 12))
 
 
-def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False, target=None):
+def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
@@ -429,7 +430,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             elif not readonly and fid not in claimed:
                 # Finish the record we started. Checking the budget between
                 # lookup and admission can skip the same boundary file forever.
-                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal, target)
+                _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal)
         if time.monotonic() >= deadline:
             break
     with db:
@@ -455,10 +456,8 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
 
 
 def _check(host, payload, wash):
-    if payload == {"check": True}:
-        return {"state": "ready" if host.roots else "directory", "protocol": 1}
     folders = payload.get("folders", {})
-    if (payload.get("protocol") != 2 or not isinstance(folders, dict)
+    if (not isinstance(folders, dict)
             or not set(folders).issubset({"movie", "series", "upgrade"})):
         return {"state": "scope"}
     if not host.roots or any(
@@ -467,10 +466,20 @@ def _check(host, payload, wash):
         for kind, fid in folders.items()
     ):
         return {"state": "directory"}
-    return {"state": "ready", "protocol": 2}
+    return {"state": "ready"}
 
 
 def handoff(plugin, payload, version):
+    if not compatible(payload):
+        return {"state": "incompatible", "protocol": PROTOCOL}
+    media = payload.get("media")
+    if (isinstance(media, dict) and media.get("kind") == "movie" and payload.get("mode") != "prepare"
+            and not isinstance(payload.get("movie_files"), list)):
+        return {"state": "incompatible", "protocol": PROTOCOL}
+    return {**_run(plugin, payload, version), "protocol": PROTOCOL}
+
+
+def _run(plugin, payload, version):
     with plugin._lock:
         wash = plugin._root
         cms = getattr(plugin, "_cms", None) if "batch" in payload else None
@@ -499,7 +508,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
         if "media" in payload and not identity.valid(media):
             return {"state": "scope"}
         if payload.get("mode") == "prepare":
-            if (not media or payload.get("protocol") != 3 or type(payload.get("upgrade")) is not bool
+            if (not media or type(payload.get("upgrade")) is not bool
                     or not isinstance(payload.get("folder"), str) or not _NUMBER.fullmatch(payload["folder"])):
                 return {"state": "scope"}
             parent = _folder(host, payload["folder"], payload["upgrade"], wash)
@@ -512,8 +521,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 or len(set(ids)) != len(ids)):
             return {"state": "scope"}
         now = int(time.time())
-        mode = payload.get("mode", "legacy")
-        expires = payload.get("expires", now + 3600 if mode == "legacy" else None)
+        mode = payload.get("mode")
+        expires = payload.get("expires")
         from .receipts import FOLLOW, previous
         submitted = payload.get("submitted")
         if submitted is not None and (type(submitted) is not int or not 0 < submitted <= now + 60):
@@ -540,13 +549,13 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     or not isinstance(payload.get("movie_files"), list)
                     or len(payload["movie_files"]) != int(retry)):
                 return {"state": "uncertain"}
-        if (mode not in ("legacy", "submit", "advance", "retry") and not readonly
+        if (mode not in ("submit", "advance", "retry") and not readonly
                 or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly and modern else 0)
                 or expires > now + 3660):
             return {"state": "uncertain"}
         binding = [folder, sorted(ids), upgrade, str(wash)]
         if media:
-            if (payload.get("protocol") != 3 or not isinstance(payload.get("parent"), str)
+            if (not isinstance(payload.get("parent"), str)
                     or not _NUMBER.fullmatch(payload["parent"]) or payload.get("season", media["season"]) != media["season"]):
                 return {"state": "scope"}
             binding.extend([media, payload["parent"]])
@@ -571,7 +580,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 if denial[0] != sha256(request.encode()).hexdigest():
                     return {"state": "scope"}
                 if payload.get("explain") is True:
-                    return dict(state="rejected", reason=denial[1], protocol=3, key=key, media=media)
+                    return dict(state="rejected", reason=denial[1], key=key, media=media)
                 return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
             if checking and row:
@@ -608,6 +617,18 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             receipt = (db, previous(db, key), submitted) if modern else None
             files = known
             movie = media and media["kind"] == "movie"
+            if movie and row:
+                from .cms_sync import needs_confirmation
+                # A pre-upgrade batch may have frozen unconfirmed leaves. Never replay it.
+                review = cms and needs_confirmation(db, key, cms, wash)
+                if review or payload["movie_files"]:
+                    sources = sorted([fid, str(Path(source).relative_to(base))] for source, fid in known)
+                    if not payload["movie_files"]:
+                        return dict(state="sources", key=key, media=media, movie_files=sources, history_only=True)
+                    if payload["movie_files"] != sources:
+                        return _mismatch()
+                    if review:
+                        readonly = True
             # A frozen movie plan never grows. Follow its exact sources only.
             refresh = not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
             if refresh:
@@ -623,8 +644,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             # Reuse MP reads only within this single observation. A later retry
             # checks again, as do native admission and the post-call proof.
             observed_status = {}
-            legacy_movie = movie and not row and not moved and "movie_files" not in payload
-            if movie and not row and not moved and (readonly or checking or legacy_movie):
+            if movie and not row and not moved and (readonly or checking):
                 for source, fid in files:
                     history = host.history.get_by_src(source, storage="u115")
                     if history and (not _same_source(history, source, fid)
@@ -633,16 +653,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         return _mismatch()
                     queued = None if history and history.status else host.pending(source)
                     observed_status[fid] = (history, queued)
-            target = None
-            if legacy_movie and not readonly:
-                if all(history or queued for history, queued in observed_status.values()):
-                    readonly = True
-                else:
-                    target = identity.legacy_movie_target(media, files)
-                    if target is False:
-                        return {"state": "scope"}
             has_evidence = any(history or queued for history, queued in observed_status.values())
-            if movie and not row and "movie_files" in payload:
+            if movie and not row:
                 # A top-level 115 ID may be a folder. Bind ROW's confirmation
                 # to the exact leaves found again under this lane, never a path supplied by ROW.
                 sources = sorted([fid, str(Path(path).relative_to(base))] for path, fid in files)
@@ -652,7 +664,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     if journal.blocked:
                         readonly = True
                     elif readonly:
-                        return dict(state="sources", key=key, protocol=3, media=media,
+                        return dict(state="sources", key=key, media=media,
                                     movie_files=sources, retryable=True)
                 # History and queue entries prove MP activity, not ROW's approval
                 # of a visible leaf. Confirm it just like an already moved file.
@@ -660,13 +672,13 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     if moved:
                         journal.blocked = "prior_history"
                     if payload["movie_files"] == []:
-                        return dict(state="sources", key=key, protocol=3, media=media,
+                        return dict(state="sources", key=key, media=media,
                                     movie_files=sources, history_only=True)
                     if payload["movie_files"] != sources:
                         return _mismatch()
                     readonly = True
                 elif payload["movie_files"] == [] and not readonly:
-                    return dict(state="sources", key=key, protocol=3, media=media, movie_files=sources)
+                    return dict(state="sources", key=key, media=media, movie_files=sources)
                 elif (retry or not readonly or payload["movie_files"]) and payload["movie_files"] != sources:
                     return {"state": "scope"}
             if readonly and observed_status and not has_evidence:
@@ -693,8 +705,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                 directories=receipt[1] if modern else None)
             result = _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires,
                               journal=journal, observed_status=observed_status if readonly else {},
-                              cms=bool(cms), readonly=readonly, media=media, retry=retry,
-                              target=target)
+                              cms=bool(cms), readonly=readonly, media=media, retry=retry)
             if cms:
                 if sync == "waiting" and result["state"] in ("done", "failed"):
                     sync = settle(db, payload["batch"]["digest"], host, plugin, version)
@@ -710,7 +721,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     and set(ids) != {fid for _, fid in files} and (not cms or sync == "blocked")):
                 result["state"] = "processing"
             if media:
-                result.update(protocol=3, media=media)
+                result.update(media=media)
             return result
     except Exception:
         return {"state": "unavailable"}

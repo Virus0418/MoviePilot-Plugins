@@ -242,7 +242,17 @@ class RowUpgradeRename(_PluginBase):
 
     def organize(self, payload: dict) -> dict:
         from .organize import handoff
-        return handoff(self, payload, _version)
+        reply = handoff(self, payload, _version)
+        if reply["state"] == "incompatible":
+            from .protocol import PROTOCOL
+            peer = payload.get("protocol")
+            if type(peer) is int and 0 < peer < PROTOCOL:
+                logger.warning("整理协议不兼容，请升级 ROW。")
+            elif type(peer) is int and peer > PROTOCOL:
+                logger.warning("整理协议不兼容，请升级 MP 的 ROW 整理助手。")
+            else:
+                logger.warning("无法确认整理协议，请核对 ROW 和整理助手的协议版本。")
+        return reply
 
     def records(self, trace_id=None):
         from .journal import records

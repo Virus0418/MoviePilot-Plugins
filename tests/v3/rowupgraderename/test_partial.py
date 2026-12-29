@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 import sqlite3
 import time
+from contextlib import closing
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from app.db.models.transferpending import TransferPending
@@ -87,7 +88,48 @@ class PartialTests(TestCase):
         cms_sync.recover(self.h.plugin,_version)
         c.notify.assert_not_called()
 
-    def test_legacy_stuck_movie_restarts_without_row(self):
+    def test_only_the_verified_batch_can_resume_after_restart(self):
+        import json
+        c = self.c
+        self.h.send()
+        database = Path(self.h.tmp.name) / "organize.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            current, = db.execute("SELECT binding FROM cms_parts").fetchone()
+            binding = json.loads(current)
+            binding[0] = cms_sync._binding(self.h.plugin._cms, self.h.plugin._root, previous=True)
+            db.execute("UPDATE cms_parts SET binding=?", (json.dumps(binding, sort_keys=True),))
+        c.succeed(c.files)
+        restored = database.parent / "restored"
+        restored.mkdir()
+        with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(restored / database.name)) as dest:
+            source.backup(dest)
+        self.h.tmp = NS(name=str(restored))
+        c.restart()
+        self.assertEqual(self.h.plugin.organize({"check": True, "protocol": 5, "protocols": [4, 5]}),
+                         {"state": "ready", "protocol": 4})
+        self.assertEqual(self.h.send(protocol=3)["state"], "incompatible")
+        other = item(c.folder.path + "/Unrelated.mkv", "888")
+        other.size = 9000
+        c.lookup[other.path] = other
+        c.visible = [other]
+        c.succeed(c.visible)
+        key = "b" * 64
+        self.assertEqual(self.h.send(key=key, batch=group([key], manifest=manifest(c.visible)))["cms"], "accepted")
+        c.notify.assert_called_once()
+        c.notify.reset_mock()
+        c.visible = c.files
+        cms_sync.recover(self.h.plugin, _version)
+        cms_sync.wake(self.h.plugin, _version, [c.files[0].path])
+        c.notify.assert_not_called()
+        attempts = self.h.transfer.call_count
+        self.assertEqual(self.h.send()["cms"], "accepted")
+        self.assertEqual(self.h.transfer.call_count, attempts)
+        c.restart()
+        cms_sync.recover(self.h.plugin, _version)
+        self.assertEqual(self.h.send()["cms"], "accepted")
+        c.notify.assert_called_once()
+
+    def test_approved_stuck_movie_restarts_without_row(self):
         c=self.c
         c.visible=[]
         self.h.dispatcher._all_exts_override=[".mkv",".mp4"]

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from test_plugin import RowUpgradeRename, item
 from app.plugins.rowupgraderename import organize as bridge, _version
 import sys
+import time
 from importlib.util import find_spec
 from unittest.mock import MagicMock
 # MP public source omits the packaged site matching extension. No sites used here.
@@ -24,7 +25,7 @@ class HandoffTests(TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.start_plugin()
-        self.payload = dict(key="a"*64, ids=["12345"], folder="123", upgrade=True)
+        self.payload = dict(protocol=4, mode="submit", expires=int(time.time())+3600, key="a"*64, ids=["12345"], folder="123", upgrade=True)
         self.root = item("/下载/洗版","123",kind="dir")
         self.src = item("/下载/洗版/A.mkv")
         self.src.size = 2000000000
@@ -60,7 +61,16 @@ class HandoffTests(TestCase):
         self.plugin.get_data_path = lambda: Path(self.tmp.name)
 
     def send(self, **change):
-        return self.plugin.organize({**self.payload, **change})
+        packet = {**self.payload, **change}
+        if (packet.get("media") or {}).get("kind") == "movie" and "movie_files" not in packet:
+            # Simulate the caller confirming a known-good fixture. Explicit packets go through untouched.
+            offer = self.plugin.organize({**packet, "movie_files": []})
+            if offer["state"] != "sources":
+                return offer
+            packet["movie_files"] = offer["movie_files"]
+            if offer.get("history_only"):
+                packet["mode"] = "observe"
+        return self.plugin.organize(packet)
 
     def check_once(self):
         self.assertEqual(self.send()["state"],"processing")
@@ -73,7 +83,7 @@ class HandoffTests(TestCase):
         tag = _version(self.src.fileid)
         self.records.get_by_src.return_value = SimpleNamespace(
             src_fileitem={"fileid":self.src.fileid}, status=True, dest_fileitem={"path":"/库/A"+tag+".mkv"})
-        self.assertEqual(self.send(),dict(state="done",total=1,completed=1,markers=[tag[6:-1]]))
+        self.assertEqual(self.send(),dict(state="done",protocol=4,total=1,completed=1,markers=[tag[6:-1]]))
         self.transfer.assert_called_once()
 
     def test_monitor_first(self):
@@ -95,7 +105,7 @@ class HandoffTests(TestCase):
         self.check_once()
 
     def test_directory_and_id_guard(self):
-        self.assertEqual(self.plugin.organize({"check":True})["state"],"ready")
+        self.assertEqual(self.plugin.organize({"check":True,"protocol":4})["state"],"ready")
         self.assertEqual(self.send(folder="888")["state"],"directory")
         self.assertEqual(self.send(upgrade=False)["state"],"directory")
         self.assertEqual(self.send(ids=["888"])["state"],"missing")
@@ -162,7 +172,7 @@ class HandoffTests(TestCase):
             self.assertEqual(client.post(url,json=self.payload).status_code,401)
             self.transfer.assert_not_called()
             client.headers["X-API-KEY"] = "fixture"
-            self.assertEqual(client.post(url,json={"check":True}).json(),dict(state="ready",protocol=1))
+            self.assertEqual(client.post(url,json={"check":True,"protocol":4}).json(),dict(state="ready",protocol=4))
             self.assertEqual(client.post(url,json=self.payload).json()["state"],"processing")
             self.transfer.assert_called_once()
 
@@ -174,8 +184,8 @@ class HandoffTests(TestCase):
         self.transfer.assert_not_called()
 
     def test_exact_directory_preflight(self):
-        check = {"check": True, "protocol": 2, "folders":{"upgrade":"123"}}
-        self.assertEqual(self.plugin.organize(check), {"state":"ready","protocol":2})
+        check = {"check": True, "protocol": 4, "folders":{"upgrade":"123"}}
+        self.assertEqual(self.plugin.organize(check), {"state":"ready","protocol":4})
         self.folders.get_download_dirs.return_value[0].download_path="/下载"
         self.assertEqual(self.plugin.organize(check)["state"],"directory")
         self.transfer.assert_not_called()
