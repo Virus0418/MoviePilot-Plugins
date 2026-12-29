@@ -21,7 +21,7 @@ def _display(title, year):
     return fields
 
 
-def records(plugin, trace_id=None):
+def records(plugin, trace_id=None, *, include_events=False):
     """Internal detail-page reader only. Opening a missing ledger cannot create it."""
     result = {"active": [], "history": []} if trace_id is None else {"records": []}
     with plugin._lock:
@@ -37,17 +37,24 @@ def records(plugin, trace_id=None):
                         "SELECT at,body FROM trace_events WHERE trace=? AND at>=? ORDER BY seq",
                         (trace_id, now - _MAX_AGE))]
                 return result
+            db.execute("BEGIN")
             rows = db.execute("""SELECT e.at,e.body,t.title,t.year,t.deadline FROM trace_tasks t
                 JOIN trace_events e ON e.seq=(SELECT MAX(seq) FROM trace_events WHERE trace=t.trace)
                 WHERE e.at>=? ORDER BY e.seq DESC""", (now - _MAX_AGE,)).fetchall()
-        for at, body, title, year, deadline in rows:
-            row = dict(json.loads(body), time=at)
-            active = (deadline > now and row["state"] not in ("done", "failed")
-                      and (row["state"] != "blocked" or row["stage"] == "retry"))
-            if not active and len(result["history"]) >= 50:
-                continue
-            fields = _display(title, year)
-            result["active" if active else "history"].append({**row, **fields})
+            for at, body, title, year, deadline in rows:
+                row = dict(json.loads(body), time=at)
+                active = (deadline > now and row["state"] not in ("done", "failed")
+                          and (row["state"] != "blocked" or row["stage"] == "retry"))
+                if not active and len(result["history"]) >= 50:
+                    continue
+                fields = _display(title, year)
+                result["active" if active else "history"].append({**row, **fields})
+            if include_events:
+                selected = {row["trace_id"]: row for group in result.values() for row in group}
+                for trace, at, body in db.execute("""SELECT trace,at,body FROM trace_events
+                        WHERE trace IN (SELECT value FROM json_each(?)) AND at>=? ORDER BY seq""",
+                        (json.dumps(list(selected)), now - _MAX_AGE)):
+                    selected[trace].setdefault("events", []).append(dict(json.loads(body), time=at))
     except (OSError, sqlite3.Error, TypeError, ValueError, KeyError):
         pass
     return result
@@ -104,18 +111,25 @@ class Journal:
             counts = {k: previous.get(k) for k in _COUNTS}
             counts.update({k: self.selection[k] for k in _COUNTS if k in self.selection})
             counts.update({k: reply[k] for k in ("completed", "total") if k in reply})
-            facts = db.execute("SELECT attempts,outcome FROM dispatch_facts WHERE id=?", (self.key,)).fetchall()
+            facts = db.execute("SELECT attempts,outcome,retry FROM dispatch_facts WHERE id=?", (self.key,)).fetchall()
             claims = db.execute("SELECT COUNT(*) FROM sent WHERE id=?", (self.key,)).fetchone()[0]
-            if claims > len(facts) or any(status == "reserved" for _, status in facts):
-                counts.update(attempts=None, accepted=None)
+            if claims > len(facts) or any(status == "reserved" for _, status, _ in facts):
+                counts.update(attempts=None, accepted=None, retries=None)
             else:
-                counts.update(attempts=sum(n for n, _ in facts),
-                              accepted=None if any(s == "unknown" for _, s in facts)
-                              else sum(s == "accepted" for _, s in facts))
+                counts.update(attempts=sum(n for n, _, _ in facts),
+                              retries=sum(n - 1 + retry for n, _, retry in facts),
+                              accepted=None if any(s == "unknown" for _, s, _ in facts)
+                              else sum(s == "accepted" for _, s, _ in facts))
             mode = self.base["mode"]
             events = []
             def emit(stage, state, reason):
-                events.append(dict(self.base, **counts, stage=stage, state=state, reason=reason, time=now))
+                event = dict(self.base, **counts, stage=stage, state=state, reason=reason, time=now)
+                if stage == "selection" and state in ("ready", "missing", "ambiguous"):
+                    event.update(completed=None, total=None)
+                    if self.called:
+                        event.update(attempts=previous.get("attempts", 0), accepted=previous.get("accepted", 0),
+                                     retries=previous.get("retries", 0))
+                events.append(event)
 
             state = reply["state"]
             if self.selection:

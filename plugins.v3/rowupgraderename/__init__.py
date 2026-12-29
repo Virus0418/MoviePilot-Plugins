@@ -273,7 +273,9 @@ class RowUpgradeRename(_PluginBase):
                "cms_enabled": False, "cms_url": "", "cms_token": ""}
 
     def get_page(self) -> list[dict]:
-        return []
+        from .journal import records
+        from .page import detail
+        return detail(records(self, include_events=True))
 
     def stop_service(self) -> None:
         with self._lock:
