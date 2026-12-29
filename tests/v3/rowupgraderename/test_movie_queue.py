@@ -22,9 +22,25 @@ class MovieQueueTests(TestCase):
         for mid, title, year, name in (
             ("346646", "老手", "2015", "Veteran.2015.KOREAN.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-RARBG.mkv"),
             ("995926", "老手2", "2024", "I.The.Executioner.2024.1080p.BluRay.Remux.AVC.DTS-HD.MA.5.1-ParkHD.mkv"),
+            ("524434", "永恒族", "2021", "Eternals.2021.UHD.BluRay.2160p.x265.10bit.DoVi.-SSDSSE.mkv"),
         ):
-            for parent in (None, name[:-4]):
+            for parent in (None, name[:-4], "【发布 www.new-site.invalid】" + name[:-4],
+                           "【高清影视之家发布 www.SSDSSE.com】" + title + "[HDR+杜比视界双版本][简繁英双语合成尾部]"):
                 self.check_queue(name, "processing", parent=parent, mid=mid, title=title, year=year)
+
+    def test_release_notes_and_supplement_folders_have_different_roles(self):
+        name = "Film.2026.2160p.mkv"
+        for parent in ("【站点发布】电影[含预告和花絮]", "Film.2026 + Extras", "三块广告牌[无广告]",
+                       "【关注公众号获取更多资源】Film.2026", "Film.2026.Bonus.Pack"):
+            self.check_queue(name, "processing", parent=parent)
+        for parent in ("Sample", "【花絮】", "Extras", "Trailers", "广告视频", "Disc 1", "Bonus.Features",
+                       "扫码领福利", "Extras - Interviews", "花絮合集"):
+            self.check_queue(name, "missing", parent=parent)
+        for leaf in ("Film.Extras.Interviews", "预告片合集", "推广短片", "广告勿删", "赞助广告"):
+            self.check_queue(leaf + ".mkv", "missing")
+        for leaf in ("Ad.Astra.2026", "The.Extra.Man.2026", "三块广告牌.2026", "The.Net.2026.1080p",
+                     "Film.2026[无广告]"):
+            self.check_queue(leaf + ".mkv", "processing")
 
     def test_disc_image_and_case(self):
         for suffix in ("iso", "ISO", "mkv", "MKV"):
@@ -53,7 +69,13 @@ class MovieQueueTests(TestCase):
             video = fixture.item(folder.path + "/" + name, "456")
             video.size = 66000000000
             t.c.lookup.update({i.path: i for i in (lane, folder, video)})
-            h.storage.list_files.side_effect = lambda fileitem, recursion: [folder] if parent and fileitem == lane else [video]
+            files = [video]
+            if parent:
+                for i in range(3):
+                    image = fixture.item(folder.path + f"/更多无水印 www.example.invalid {i}.jpg", str(501+i))
+                    image.size = 1300000
+                    files.append(image)
+            h.storage.list_files.side_effect = lambda fileitem, recursion: [folder] if parent and fileitem == lane else files
             h.storage.get_item.return_value = video
             h.payload.update(media=t.media, ids=[folder.fileid if parent else video.fileid], mode="submit", explain=True)
             t.chain.recognize_media.return_value = TheMovieDbModule._build_media_info_base(
@@ -98,10 +120,14 @@ class MovieQueueTests(TestCase):
                 t.dispatch.assert_not_called()
                 result = h.send(movie_files=result["movie_files"])
                 call = t.dispatch.call_args.kwargs
+                self.assertEqual((call["fileitem"].path, call["fileitem"].type, call["media_source"]),
+                                 (video.path, "file", fixture.MediaSource.TMDB))
                 self.assertEqual((call["fileitem"].fileid, call["media_id"], call["mtype"], call["season"],
                                   call["force"], call["background"]), (video.fileid, mid, fixture.MediaType.MOVIE, None, False, True))
             self.assertEqual(result["state"], state)
             self.assertEqual(h.send()["state"], state)
+            t.chain.recognize_by_meta.assert_not_called()
+            self.assertEqual(t.chain.recognize_media.call_count, int(state == "processing"))
             with factory() as db:
                 self.assertEqual((t.dispatch.call_count, db.query(TransferPending).count(),
                                   real._queue.qsize(), len(real.get_queue_tasks())), (int(state == "processing"),)*4)

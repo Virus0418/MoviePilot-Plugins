@@ -182,7 +182,8 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     if receipt:
                         continue
                     return "scope"
-                if not item.size or len(files) + len(candidates) >= 512 or "BDMV" in (part.upper() for part in path.parts):
+                if (not item.size or movie and item.size < 0 or len(files) + len(candidates) >= 512
+                        or "BDMV" in (part.upper() for part in path.parts)):
                     return "scope"
                 if admission:
                     candidates.append(item)
@@ -335,9 +336,20 @@ def _mismatch():
     return {"state": "uncertain", "dispatch": "unknown", "reason": "history_mismatch"}
 
 
+def _movie_details(path, name, size, extension):
+    # The 115 listing's extension is an icon. Only compare the refreshed file or saved source.
+    source = Path(path)
+    return (name in (None, source.name) and (size is None or type(size) is int and size > 0)
+            and (not extension or str(extension).casefold() == source.suffix[1:].casefold()))
+
+
 def _same_source(row, path, fid):
-    return (str((getattr(row, "src_fileitem", None) or {}).get("fileid")) == fid
-            and getattr(row, "src", path) == path)
+    # Older MP histories only retain the ID. Reject contradicting source details when present.
+    item = getattr(row, "src_fileitem", None) or {}
+    return (str(item.get("fileid")) == fid and getattr(row, "src", path) == path
+            and item.get("storage") in (None, "u115") and item.get("type") in (None, "file")
+            and item.get("path") in (None, path)
+            and _movie_details(path, item.get("name"), item.get("size"), item.get("extension")))
 
 
 def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal):
@@ -347,6 +359,8 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     current = host.lookup(Path(path))
     if (not current or current.type != "file" or current.storage != "u115"
             or str(current.fileid) != fid or current.path != path):
+        return
+    if media and media["kind"] == "movie" and not _movie_details(path, current.name, current.size, current.extension):
         return
     with plugin._lock:
         if not plugin._bridge or plugin._root != wash or time.time() >= expires:

@@ -35,7 +35,7 @@ class AdmissionTests(TestCase):
         self.addCleanup(patch.stop)
         return patch.start()
 
-    def package(self, series=False, upgrade=False, count=1):
+    def package(self, series=False, upgrade=False, count=1, release="Films"):
         h,c = self.h,self.c
         if not upgrade:
             c.cfg.update(source_dir="/wash")
@@ -50,7 +50,7 @@ class AdmissionTests(TestCase):
                          original_title="Shameless" if series else "The Foreigner",names=[], year=None if series else "2017")
         self.chain.recognize_media.return_value = self.target
         lane=item(c.root.path+"/"+self.media["lane"],"333",kind="dir")
-        self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/Films"),"444",kind="dir")
+        self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/" + release),"444",kind="dir")
         c.lookup.update({p.path:p for p in (lane,self.pack)})
         h.storage.list_files.side_effect=lambda fileitem,recursion: [self.pack] if fileitem==lane else self.visible
         h.payload.update(parent=c.root.fileid,folder="333",ids=["444"],media=self.media,protocol=4,
@@ -120,6 +120,56 @@ class AdmissionTests(TestCase):
         self.assertEqual(self.h.send()["total"], 1)
         self.finish()
 
+    def test_same_release_with_different_contents(self):
+        self.package(upgrade=True, release="【发布 www.new-site.invalid】Film[含花絮]")
+        for i in range(3):
+            image = item(self.pack.path + f"/poster{i}.jpg", str(901+i))
+            image.size = 1300000
+            image.extension = "mkv"  # A listing icon cannot promote an image.
+            self.visible.append(image)
+        self.assertEqual(self.h.send()["state"], "missing")
+        for label in ("广告片", "广告视频", "扫码领福利", "www.spam.invalid", "Film.Sample", "Film.Trailer", "Ad.1080p"):
+            self.add(label, 30000000000, False)
+        self.assertEqual(self.h.send()["state"], "missing")
+        film = self.add("Film.2160p", 18980000000)
+        self.assertEqual(self.h.send(ids=["999"])["state"], "missing")
+        self.dispatch.assert_not_called()
+        other = self.add("Film.1080p", 1, False)
+        self.assertEqual(self.h.send()["state"], "missing")
+        self.visible.remove(other)
+        for _ in range(2):
+            self.assertEqual(self.h.send()["state"], "processing")
+        self.dispatch.assert_called_once()
+        self.assertEqual(self.dispatch.call_args.kwargs["fileitem"].fileid, film.fileid)
+        self.finish()
+
+    def test_expired_release_selects_but_never_submits(self):
+        self.package(release="【发布 www.new-site.invalid】Film[含花絮]")
+        self.add("Film.2160p", 1)
+        self.h.payload.update(mode="observe", expires=self.f.now-1, submitted=self.f.now-4000)
+        for _ in range(2):
+            reply = self.h.send(diagnostics=True)
+            self.assertEqual((reply["state"], reply["dispatch"]), ("missing", "not_sent"))
+            row = reply["diagnostics"][0]
+            self.assertEqual((row["selected"], row["attempts"]), (1, 0))
+            self.assertIn("expired", [event["reason"] for event in reply["diagnostics"]])
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_movie_rechecks_available_metadata_before_dispatch(self):
+        self.package()
+        film = self.add("Film", -1)
+        self.assertEqual(self.h.send()["state"], "scope")
+        film.size = 1
+        for conflict in (dict(name="广告.mkv"), dict(extension="jpg"), dict(size=0)):
+            self.c.lookup[film.path] = film.model_copy(update=conflict)
+            self.h.send()
+            self.dispatch.assert_not_called()
+        self.c.lookup[film.path] = film
+        self.assertEqual(self.h.send()["state"], "processing")
+        self.dispatch.assert_called_once()
+        self.c.notify.assert_not_called()
+
     def test_multiple_movies_or_encodes_are_not_ranked_by_size(self):
         self.package(upgrade=True)
         self.add("The.Foreigner.2017.2160p", 22000, False)
@@ -151,7 +201,7 @@ class AdmissionTests(TestCase):
         self.finish()
 
     def test_moved_history_does_not_promote_remaining_sibling(self):
-        self.package()
+        self.package(release="【发布 www.new-site.invalid】Film[含花絮]")
         sibling = self.add("Another.File", 9000, False)
         path = self.pack.path + "/Already.Moved.mkv"
         history = NS(src=path, src_fileitem=dict(fileid="789", parent_fileid=self.pack.fileid),
@@ -165,7 +215,7 @@ class AdmissionTests(TestCase):
         offer = self.h.send(mode="observe", movie_files=[])
         self.assertTrue(offer["history_only"])
         self.assertNotIn("retryable", offer)
-        self.assertEqual(offer["movie_files"], [["789", "Films/Already.Moved.mkv"]])
+        self.assertEqual(offer["movie_files"], [["789", self.pack.name + "/Already.Moved.mkv"]])
         self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
         self.f.expire()
         self.c.notify.assert_called_once()
@@ -174,7 +224,8 @@ class AdmissionTests(TestCase):
     def test_moved_extras_never_claim_success_or_enable_sibling_retry(self):
         from app.plugins.rowupgraderename import receipts
         self.retry_fixture()
-        for via_hook, name in ((False, "广告"), (False, "Sample"), (True, "Trailer"), (True, "广告")):
+        for via_hook, name in ((False, "广告"), (False, "Sample"), (True, "Trailer"), (True, "广告"),
+                               (False, "www.spam.invalid"), (True, "扫码领福利")):
             with self.subTest(via_hook=via_hook, name=name):
                 extra = self.add(name, 900, False)
                 extra.parent_fileid = self.pack.fileid
@@ -194,6 +245,42 @@ class AdmissionTests(TestCase):
                     self.assertFalse(db.execute("SELECT files FROM jobs").fetchall())
                     with db:
                         db.execute("DELETE FROM source_moves WHERE fid=?", (extra.fileid,))
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_nested_extra_is_excluded_before_and_after_mp_moves_it(self):
+        from app.plugins.rowupgraderename import receipts
+        self.package(release="【发布 www.new-site.invalid】Film[含花絮]")
+        folder = item(self.pack.path + "/Extras", "888", kind="dir")
+        clip = item(folder.path + "/Film.mkv", "889")
+        clip.size = 50000000000
+        clip.parent_fileid = folder.fileid
+        self.c.lookup.update({folder.path: folder, clip.path: clip})
+        self.visible.append(clip)
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        children = {lane.path: [self.pack], self.pack.path: [folder], folder.path: self.visible}
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: children[fileitem.path]
+        self.assertEqual(self.h.send()["state"], "missing")
+        receipts.remember(self.h.plugin, clip)
+        self.visible.clear()
+        self.c.succeed([clip])
+        for _ in range(2):
+            self.assertEqual(self.h.send(mode="observe", movie_files=[])["reason"], "history_mismatch")
+        self.dispatch.assert_not_called()
+        self.c.notify.assert_not_called()
+
+    def test_moved_source_metadata_must_not_contradict_the_video(self):
+        self.package()
+        path = self.pack.path + "/Film.mkv"
+        row = NS(src=path, status=True, type=self.kind.value, media_id="34307", media_source="themoviedb",
+                 dest_fileitem={"path": "/library/Film.mkv"})
+        self.h.records.list_success_by_src.return_value = [row]
+        self.h.records.get_by_src.side_effect = lambda src, storage: row
+        for conflict in (dict(storage="local"), dict(type="dir"), dict(size=0), dict(name="广告.mkv"),
+                         dict(path=self.pack.path + "/Sample.mkv"), dict(extension="jpg")):
+            with self.subTest(conflict=conflict):
+                row.src_fileitem = dict(fileid="789", parent_fileid=self.pack.fileid, **conflict)
+                self.assertEqual(self.h.send(mode="observe", movie_files=[])["reason"], "history_mismatch")
         self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
 
