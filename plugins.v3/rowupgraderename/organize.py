@@ -75,6 +75,28 @@ class Host:
                         and pending.terminal_history_id == row.id and pending.settlement_revision
                         and pending.settlement_revision == row.transfer_settlement_revision)
 
+    def bound_failure(self, row, media, fid):
+        from app.db.oper.transferpending import TransferPendingOper
+        from app.schemas.types import MediaSource, MediaType
+        with self.storage.transfer_admission_repository._session_factory() as session:
+            pending = TransferPendingOper(db=session).get_by_task_id(task_id=row.transfer_task_id)
+            if not pending or pending.terminal_history_id != row.id or pending.settlement_revision != row.transfer_settlement_revision:
+                return False
+            plan = pending.planning_input
+            item = plan.get("source_fileitem") or {}
+            return (pending.execution_state == "failed" and not pending.lease_token
+                    and pending.storage == item.get("storage") == "u115" and pending.src_path == item.get("path") == row.src
+                    and str(item.get("fileid")) == fid and str(plan.get("media_id")) == media["tmdb_id"]
+                    and (not item.get("size") or (row.src_fileitem or {}).get("size") in (None, item["size"]))
+                    and plan.get("media_source") == MediaSource.TMDB.value and plan.get("media_type") == MediaType.MOVIE.value)
+
+    def retry_failed(self, task_id):
+        from app.application.transfer.execution import TransferExecutionCommand
+        from app.chain.transfer.facade import TransferChain
+        command = TransferExecutionCommand(TransferChain().transfer_execution_repository)
+        return command.request_retry(task_id=task_id, requested_by="row_manual",
+                                     reason="ROW 管理员提交整理").accepted
+
     def active_under(self, directories):
         """Include admissions which are not yet visible in a directory listing."""
         if not directories:
@@ -128,7 +150,7 @@ def _moved(host, root, ids, directories=None, movie=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None, *, listing=None, renamed=None):
     root = Path(folder.path)
     movie = admission[2] if admission and admission[2]["kind"] == "movie" else None
     pending, files, visited = [(folder, root, 0)], [], set()
@@ -162,6 +184,8 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                         or parent_id and str(parent_id) != str(parent.fileid)):
                     return "scope"
                 identifiers.add(fid)
+                if listing is not None:
+                    listing[fid] = [str(parent.fileid), str(path), item.size, item.type]
             if depth == 0:
                 found.add(fid)
             if receipt and not depth and item.type == "dir":
@@ -182,7 +206,8 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     if receipt:
                         continue
                     return "scope"
-                if not item.size or len(files) + len(candidates) >= 512 or "BDMV" in (part.upper() for part in path.parts):
+                if (not item.size or movie and item.size < 0 or len(files) + len(candidates) >= 512
+                        or "BDMV" in (part.upper() for part in path.parts)):
                     return "scope"
                 if admission:
                     candidates.append(item)
@@ -197,6 +222,8 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
             return "history_mismatch"
         visible = {(item.path, str(item.fileid)) for item in candidates}
         for fid, path in prior.items():
+            if renamed == (path, fid) and any(current == fid for _, current in visible):
+                continue
             if (path, fid) in visible or [path, fid] in files or [path, fid] in known:
                 continue
             if result := host.result(path, fid):
@@ -298,6 +325,9 @@ def _tables(db):
             id TEXT, fid TEXT, until INTEGER, PRIMARY KEY(id,fid));
         CREATE TABLE IF NOT EXISTS failures (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
         CREATE TABLE IF NOT EXISTS rejected (id TEXT PRIMARY KEY, digest TEXT NOT NULL, reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS manual_attempts (
+            id TEXT, grant TEXT PRIMARY KEY, baseline TEXT, size INTEGER, outcome TEXT, task TEXT, reason TEXT, original TEXT, previous_reason TEXT);
+        CREATE INDEX IF NOT EXISTS manual_ticket ON manual_attempts(id);
         CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY);
     """)
 
@@ -307,7 +337,7 @@ def _save_plan(db, key, request, files, now):
     # cannot recreate a forgotten job when both queue and history are empty.
     with db:
         db.execute("INSERT OR IGNORE INTO retired SELECT id FROM jobs WHERE created<?", (now - 30*86400,))
-        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures", "dispatch_facts"):
+        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures", "dispatch_facts", "manual_attempts"):
             db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM retired)")
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
@@ -335,9 +365,20 @@ def _mismatch():
     return {"state": "uncertain", "dispatch": "unknown", "reason": "history_mismatch"}
 
 
+def _movie_details(path, name, size, extension):
+    # The 115 listing's extension is an icon. Only compare the refreshed file or saved source.
+    source = Path(path)
+    return (name in (None, source.name) and (size is None or type(size) is int and size > 0)
+            and (not extension or str(extension).casefold() == source.suffix[1:].casefold()))
+
+
 def _same_source(row, path, fid):
-    return (str((getattr(row, "src_fileitem", None) or {}).get("fileid")) == fid
-            and getattr(row, "src", path) == path)
+    # Older MP histories only retain the ID. Reject contradicting source details when present.
+    item = getattr(row, "src_fileitem", None) or {}
+    return (str(item.get("fileid")) == fid and getattr(row, "src", path) == path
+            and item.get("storage") in (None, "u115") and item.get("type") in (None, "file")
+            and item.get("path") in (None, path)
+            and _movie_details(path, item.get("name"), item.get("size"), item.get("extension")))
 
 
 def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, journal):
@@ -347,6 +388,8 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     current = host.lookup(Path(path))
     if (not current or current.type != "file" or current.storage != "u115"
             or str(current.fileid) != fid or current.path != path):
+        return
+    if media and media["kind"] == "movie" and not _movie_details(path, current.name, current.size, current.extension):
         return
     with plugin._lock:
         if not plugin._bridge or plugin._root != wash or time.time() >= expires:
@@ -503,7 +546,10 @@ def _handoff(plugin, payload, version, wash, cms, journal):
     try:
         host = Host()
         if payload.get("check") is True:
-            return _check(host, payload, wash)
+            result = _check(host, payload, wash)
+            if payload.get("manual_movie") == 1 and result["state"] == "ready":
+                result["manual_movie"] = 1
+            return result
         media = payload.get("media")
         if "media" in payload and not identity.valid(media):
             return {"state": "scope"}
@@ -527,6 +573,9 @@ def _handoff(plugin, payload, version, wash, cms, journal):
         submitted = payload.get("submitted")
         if submitted is not None and (type(submitted) is not int or not 0 < submitted <= now + 60):
             return {"state": "scope"}
+        if mode in ("manual_check", "manual_submit", "manual_result"):
+            from .manual import review
+            return review(plugin, host, wash, payload, version, journal)
         modern = bool(cms and submitted is not None)
         if modern and "episodes" in payload:
             episodes = payload["episodes"]
