@@ -385,6 +385,40 @@ class SeriesTests(TestCase):
         t.dispatch.assert_not_called()
         t.c.notify.assert_not_called()
 
+    def test_original_refusal_requires_intact_ledger_and_unchanged_tree(self):
+        t = self.t
+        video = t.add("Show.S04E01", 500, False)
+        self.h.payload["batch"].update(bytes=500)
+        review = dict(mode="series_check", season_review=True)
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False):
+            self.assertEqual(self.h.send()["reason"], "season_mismatch")
+            path = self.h.plugin.get_data_path() / "organize.sqlite3"
+            with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(":memory:")) as snapshot:
+                db.backup(snapshot)
+                for mutation in ("DROP TABLE source_moves", "DROP TABLE receipt_scope", "DROP TABLE dispatch_facts",
+                                 "UPDATE trace_events SET body=json_set(body,'$.reason','scope')",
+                                 "UPDATE trace_events SET body=json_remove(body,'$.season_origin')",
+                                 "INSERT INTO trace_events(trace,at,stage,body) SELECT trace,at,'dispatch',body FROM trace_events"):
+                    with self.subTest(mutation=mutation):
+                        with db:
+                            db.execute(mutation)
+                        self.assertNotIn("season_proof", self.h.send(**review))
+                        self.assertFalse(db.execute("SELECT 1 FROM rejected").fetchone())
+                        snapshot.backup(db)
+            with mock.patch("app.plugins.rowupgraderename.organize.time.time", return_value=t.f.now + 35 * 86400):
+                self.assertNotIn("season_proof", self.h.send(**review))
+            self.assertNotIn("season_proof", self.h.send(**review, submitted=self.h.payload["submitted"] - 1))
+            original_id = video.fileid
+            video.fileid = "998"
+            self.assertNotIn("season_proof", self.h.send(**review))
+            video.fileid = original_id
+            proof = self.h.send(**review)["season_proof"]
+            self.assertEqual(self.h.send(**review)["season_proof"], proof)
+            video.fileid = "999"
+            self.assertNotIn("season_proof", self.h.send(**review))
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
     def test_scope_conflicts_and_partial_selection_have_no_season_message(self):
         t = self.t
         a = t.add("Show.S04E01", 500, False)

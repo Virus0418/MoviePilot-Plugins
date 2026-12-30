@@ -11,6 +11,32 @@ _COUNTS = ("candidates", "excluded", "selected", "attempts", "accepted", "comple
 _MAX_AGE = 30 * 86400
 
 
+def _event(body, at):
+    event = json.loads(body)
+    event.pop("season_origin", None)
+    return dict(event, time=at)
+
+
+def season_origin(db, key, mid, expires, deadline, now):
+    """Only the original, uncontradicted refusal can authorize an old ticket check."""
+    trace = "row-" + sha256(("row:" + key).encode()).hexdigest()[:20]
+    rows = db.execute("""SELECT e.at,e.stage,e.body FROM trace_tasks t JOIN trace_events e ON e.trace=t.trace
+                         WHERE t.trace=? AND t.kind='tv' AND t.mid=? AND t.deadline=? LIMIT 2""",
+                      (trace, mid, deadline)).fetchall()
+    if len(rows) != 1:
+        return None
+    at, stage, body = rows[0]
+    event = json.loads(body)
+    if (type(at) is not int or not max(expires - 3600, now - _MAX_AGE) <= at <= now or at >= expires
+            or stage != "selection" or event.get("stage") != stage or event.get("mode") != "submit"
+            or event.get("trace_id") != trace or event.get("kind") != "tv" or event.get("tmdb_id") != mid
+            or event.get("state") != "blocked" or event.get("reason") != "season_mismatch"
+            or any(type(event.get(k)) is not int or event[k] != 0 for k in ("attempts", "accepted", "selected", "retries"))
+            or event.get("total") or event.get("completed")):
+        return None
+    return event.get("season_origin")
+
+
 def _display(title, year):
     if (not isinstance(title, str) or not 1 <= len(title) <= 160 or not title.strip()
             or not title.isprintable() or re.search(r"[<>/\\@]|www\.|magnet:|(?:token|password|apikey)\s*[:=]", title, re.I)):
@@ -33,7 +59,7 @@ def records(plugin, trace_id=None, *, include_events=False):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
             if trace_id is not None:
                 if isinstance(trace_id, str) and re.fullmatch(r"row-[a-f0-9]{20}", trace_id):
-                    result["records"] = [dict(json.loads(body), time=at) for at, body in db.execute(
+                    result["records"] = [_event(body, at) for at, body in db.execute(
                         "SELECT at,body FROM trace_events WHERE trace=? AND at>=? ORDER BY seq",
                         (trace_id, now - _MAX_AGE))]
                 return result
@@ -42,7 +68,7 @@ def records(plugin, trace_id=None, *, include_events=False):
                 JOIN trace_events e ON e.seq=(SELECT MAX(seq) FROM trace_events WHERE trace=t.trace)
                 WHERE e.at>=? ORDER BY e.seq DESC""", (now - _MAX_AGE,)).fetchall()
             for at, body, title, year, deadline in rows:
-                row = dict(json.loads(body), time=at)
+                row = _event(body, at)
                 active = (deadline > now and row["state"] not in ("done", "failed")
                           and (row["state"] != "blocked" or row["stage"] == "retry"))
                 if not active and len(result["history"]) >= 50:
@@ -54,7 +80,7 @@ def records(plugin, trace_id=None, *, include_events=False):
                 for trace, at, body in db.execute("""SELECT trace,at,body FROM trace_events
                         WHERE trace IN (SELECT value FROM json_each(?)) AND at>=? ORDER BY seq""",
                         (json.dumps(list(selected)), now - _MAX_AGE)):
-                    selected[trace].setdefault("events", []).append(dict(json.loads(body), time=at))
+                    selected[trace].setdefault("events", []).append(_event(body, at))
     except (OSError, sqlite3.Error, TypeError, ValueError, KeyError):
         pass
     return result
@@ -64,6 +90,7 @@ class Journal:
     def __init__(self):
         self.path = None
         self.selection = {}
+        self.season_origin = None
         self.called = 0
         self.blocked = None
         self.history = {}
@@ -178,7 +205,10 @@ class Journal:
                 reply["diagnostics"] = events
             changed = False
             for event in events:
-                body = json.dumps({k: v for k, v in event.items() if k != "time"}, sort_keys=True)
+                saved = {k: v for k, v in event.items() if k != "time"}
+                if self.season_origin and event["reason"] == "season_mismatch":
+                    saved["season_origin"] = self.season_origin
+                body = json.dumps(saved, sort_keys=True)
                 last = db.execute("SELECT body FROM trace_events WHERE trace=? AND stage=? ORDER BY seq DESC LIMIT 1",
                                   (self.trace, event["stage"])).fetchone()
                 if last and last[0] == body and not (changed and event is events[-1]):
