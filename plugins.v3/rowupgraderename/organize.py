@@ -57,6 +57,31 @@ class Host:
         return self.storage.transfer_admission_repository.get_task_id_by_identity(
             storage="u115", src_path=path)
 
+    def owns(self, db, key, fid, row):
+        """MP clears transfer_task_id on success and can reuse a history ID."""
+        from app.db.models.transfersettlementreceipt import TransferSettlementReceipt as Receipt
+        from app.db.models.outbox import OutboxMessage
+        from sqlalchemy import select
+        if not getattr(row, "id", None) or getattr(row, "origin", None) == "external":
+            return False
+        with self.storage.transfer_admission_repository._session_factory() as session:
+            receipt = session.scalar(select(Receipt).where(Receipt.history_id == row.id)
+                                     .order_by(Receipt.id.desc()).limit(1))
+            if (not receipt or receipt.src_storage != "u115" or receipt.src != row.src
+                    or receipt.history_status != row.status or not self.admitted(db, key, fid, receipt.task_id)):
+                return False
+            # Overwrite declined also settles as succeeded but merely reuses an older history.
+            event = f"transfer.result:{receipt.task_id}:{receipt.settlement_revision}:{receipt.outcome}:v1"
+            payload = session.scalar(select(OutboxMessage.payload).where(OutboxMessage.event_key == event))
+            item = (payload or {}).get("fileitem") or {}
+            return bool(payload and payload.get("transfer_history_id") == row.id
+                        and item.get("fileid") == fid and item.get("storage") == "u115" and item.get("path") == row.src)
+
+    @staticmethod
+    def admitted(db, key, fid, task):
+        return bool(task and db.execute("SELECT 1 FROM row_admissions WHERE id=? AND fid=? AND task=?",
+                                        (key, fid, task)).fetchone())
+
     def finished_failure(self, path, row):
         """MP retains failed admissions. Require the same terminal history, never a queued retry."""
         if row.status is not False:
@@ -319,6 +344,7 @@ def _tables(db):
         CREATE TABLE IF NOT EXISTS media_sizes (id TEXT PRIMARY KEY, peak INTEGER);
         CREATE TABLE IF NOT EXISTS sent (id TEXT, fid TEXT, PRIMARY KEY(id,fid));
         CREATE INDEX IF NOT EXISTS sent_fid ON sent(fid);
+        CREATE TABLE IF NOT EXISTS row_admissions (id TEXT, fid TEXT, task TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS dispatch_facts (
             id TEXT, fid TEXT, attempts INTEGER, started INTEGER, outcome TEXT, retry INTEGER,
             PRIMARY KEY(id,fid));
@@ -340,7 +366,7 @@ def _save_plan(db, key, request, files, now):
     # cannot recreate a forgotten job when both queue and history are empty.
     with db:
         db.execute("INSERT OR IGNORE INTO retired SELECT id FROM jobs WHERE created<?", (now - 30*86400,))
-        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures", "dispatch_facts", "manual_attempts"):
+        for table in ("jobs", "media_sizes", "sent", "progress", "deferred", "failures", "dispatch_facts", "manual_attempts", "row_admissions"):
             db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM retired)")
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
@@ -489,12 +515,17 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     try:
         journal.called += 1
         journal.started = int(time.time())
-        ok = identity.dispatch(current, media) if media else host.dispatch(current)
+        if media:
+            from .origin import delegation
+            with delegation(db, key, current):
+                ok = identity.dispatch(current, media)
+        else:
+            ok = host.dispatch(current)
         # MP can also return True after skipping a duplicate. Only the
         # admission repository can confirm that this source entered the queue.
         if ok is False:
             outcome = "declined"
-        elif ok is True and media and media["kind"] == "movie" and host.pending(path):
+        elif ok is True and media and media["kind"] == "movie" and host.admitted(db, key, fid, host.pending(path)):
             outcome = "accepted"
     finally:
         with db:
@@ -532,6 +563,8 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             result = host.history.get_by_src(path, storage="u115")
         else:
             result = host.result(path, fid)
+        if media and result and not host.owns(db, key, fid, result):
+            return _mismatch()
         if media and media["kind"] == "movie" and result and not _same_source(result, path, fid):
             return _mismatch()
         if result and result.status:

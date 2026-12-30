@@ -148,7 +148,7 @@ def register(db, payload, config, wash, files, observed, new, expires, *, direct
     return "waiting" if ready else "incomplete"
 
 
-def _histories(rows, host, version, config, wash, scopes, require_partial=False):
+def _histories(db, rows, host, version, config, wash, scopes, require_partial=False):
     seen, destinations = set(), set()
     binding = _binding(config, wash)
     video_success = False
@@ -168,7 +168,7 @@ def _histories(rows, host, version, config, wash, scopes, require_partial=False)
                     set(settings.RMT_SUBEXT) | set(settings.RMT_AUDIOEXT)):
                 continue
             row = host.result(path, fid)
-            if not row:
+            if not row or (bound and fid in media and not host.owns(db, key, fid, row)):
                 return False
             recorded_size = (row.src_fileitem or {}).get("size")
             if size and recorded_size and str(size) != str(recorded_size):
@@ -221,7 +221,7 @@ def settle(db, digest, host, plugin, version, *, recovery=False, timer=None):
     directories = {path for dirs, _ in scopes.values() for path in dirs.values()}
     active = scopes and (any(r[6] <= now for r in rows) or host.active_under(directories))
     if active or not _histories(
-            [r[:5] for r in rows], host, version, config, wash, scopes,
+            db, [r[:5] for r in rows], host, version, config, wash, scopes,
             require_partial=any(r[6] <= now for r in rows)):
         receipts.cancel(plugin, digest)
         return "waiting"

@@ -75,7 +75,7 @@ class MovieQueueTests(TestCase):
     def check_queue(self, name, state, parent=None, mid="1241803", title="悲惨世界", year="2026", size=66_000_000_000):
         with self.subTest(name=name, parent=parent), ExitStack() as scope:
             t = fixture.AdmissionTests()
-            t.setUp()
+            t.setUp(synthetic_receipts=False)
             scope.callback(t.doCleanups)
             t.package()
             h = t.h

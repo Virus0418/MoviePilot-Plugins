@@ -37,7 +37,7 @@ class RowUpgradeRename(_PluginBase):
     plugin_name = "ROW 整理助手"
     plugin_desc = "联动 ROW 整理 115 文件，洗版添加版本尾缀，支持整批完成后通知 CMS 增量同步。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.0"
+    plugin_version = "1.9.1"
     plugin_author = "Virus0418"
     author_url = "https://github.com/Virus0418"
     plugin_config_prefix = "rowupgraderename_"
@@ -142,6 +142,10 @@ class RowUpgradeRename(_PluginBase):
     @eventmanager.register(ChainEventType.TransferRename, priority=100)
     def rename(self, event: Event) -> None:
         data = event.event_data
+        if self._bridge:
+            from .origin import native
+            if native(data.source_item):
+                return
         with self._lock:
             source = self._source(data.source_item)
             if not source or (data.source_path and PurePosixPath(data.source_path) != source):
@@ -176,6 +180,9 @@ class RowUpgradeRename(_PluginBase):
         data = event.event_data
         if self._bridge and not data.cancel and data.fileitem:
             from .identity import incompatible
+            from .origin import native
+            if native(data.fileitem):
+                return
             if (PurePosixPath(data.fileitem.path or "").suffix.lower() in settings.RMT_MEDIAEXT
                     and incompatible(data.fileitem, getattr(data, "mediainfo", None), getattr(data, "meta", None))):
                 data.cancel = True
@@ -217,6 +224,14 @@ class RowUpgradeRename(_PluginBase):
         with self._lock:
             if not self._cms or not path or len(self._events) >= 2048:
                 return
+            from .identity import lane
+            from .origin import delegated_event
+            storage = item.get("storage") if isinstance(item, Mapping) else getattr(item, "storage", None)
+            if storage in (None, "u115") and lane(path):
+                key = data.get("idempotency_key") if isinstance(data, Mapping) else getattr(data, "idempotency_key", None)
+                fid = item.get("fileid") if isinstance(item, Mapping) else getattr(item, "fileid", None)
+                if not delegated_event(self, key, fid):
+                    return
             from .receipts import activity
             activity(self, path)
             self._events.add(str(path))
