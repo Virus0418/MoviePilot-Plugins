@@ -322,6 +322,69 @@ class SeriesTests(TestCase):
         t.dispatch.assert_not_called()
         t.c.notify.assert_not_called()
 
+    def test_terminal_season_proof_requires_complete_release_and_survives_restart(self):
+        from test_cms_sync import manifest
+        t = self.t
+        t.package(series=True, season=1, count=3, release="绝望写手.S01")
+        files = [t.add(f"绝望写手.S04E{n:02}", 500, False) for n in range(1, 4)]
+        self.h.payload.update(season_review=True)
+        batch = self.h.payload["batch"]
+        for metadata in ({}, {"bytes": 2000}, {"bytes": 0}, {"manifest": manifest(files[:-1])},
+                         {"bytes": 1500, "digest": "0"*64}, {"bytes": 1500, "manifest": ""}):
+            reply = self.h.send(batch={**batch, **metadata})
+            self.assertNotIn("season_proof", reply)
+            self.assertNotIn("reason", reply)
+        batch["bytes"] = 1500
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=True):
+            self.assertNotIn("season_proof", self.h.send())
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False):
+            reply = self.h.send()
+            self.assertEqual(len(reply["season_proof"]), 64, reply)
+            t.c.restart()
+            t.add("Show.S01E02", 500, False)
+            self.assertEqual(self.h.send(), reply)
+            self.assertNotIn("season_proof", self.h.send(batch={**batch, "bytes": 2000}))
+            self.assertEqual(self.h.send(mode="advance")["state"], "scope")
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
+    def test_no_terminal_proof_for_mixed_labels_or_a_claim_on_another_ticket(self):
+        import json
+        t = self.t
+        file = t.add("Show.S04E01", 500, False)
+        t.add("Show.S05E02", 500, False)
+        self.h.payload.update(season_review=True)
+        self.h.payload["batch"].update(bytes=1000)
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False):
+            self.assertNotIn("season_proof", self.h.send())
+            t.visible.pop()
+            self.h.payload["batch"].update(bytes=500)
+            with closing(sqlite3.connect(self.h.plugin.get_data_path() / "organize.sqlite3")) as db:
+                db.execute("INSERT INTO jobs VALUES(?,?,?,?)",
+                           ("a"*64, "[]", json.dumps([[file.path, str(file.fileid)]]), t.f.now))
+                db.commit()
+            self.assertNotIn("season_proof", self.h.send())
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
+    def test_original_ticket_review_is_never_a_submission(self):
+        t = self.t
+        t.add("Show.S04E01", 500, False)
+        self.h.payload["batch"].update(bytes=500)
+        review = dict(mode="series_check", season_review=True)
+        self.assertNotIn("season_proof", self.h.send(**review))
+        self.assertEqual(self.h.send()["state"], "scope")
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False), \
+                mock.patch("app.plugins.rowupgraderename.organize.time.time", return_value=t.f.now+90000):
+            t.add("Show.S02E02", 500, False)
+            self.assertNotIn("season_proof", self.h.send(**review))
+            t.visible.pop()
+            reply = self.h.send(**review)
+            self.assertEqual(reply["reason"], "season_mismatch", reply)
+            self.assertIn("season_proof", reply)
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
     def test_scope_conflicts_and_partial_selection_have_no_season_message(self):
         t = self.t
         a = t.add("Show.S04E01", 500, False)
