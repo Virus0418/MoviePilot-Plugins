@@ -178,7 +178,7 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     or path.name != item.name or not _NUMBER.fullmatch(fid)
                     or path.is_relative_to(wash) != upgrade):
                 return "scope"
-            if movie:
+            if admission:
                 parent_id = getattr(item, "parent_fileid", None)
                 if (item.type not in ("file", "dir") or fid in identifiers or identity.lane(path.relative_to(root))
                         or parent_id and str(parent_id) != str(parent.fileid)):
@@ -392,6 +392,11 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     if (not current or current.type != "file" or current.storage != "u115"
             or str(current.fileid) != fid or current.path != path):
         return
+    if media and media["kind"] == "tv" and listing is not None:
+        parent, source, size, kind = listing.get(fid, (None,) * 4)
+        if (source != path or kind != "file" or current.name != Path(path).name or current.size != size
+                or getattr(current, "parent_fileid", None) and str(current.parent_fileid) != parent):
+            return
     if media and media["kind"] == "movie":
         from .admission import _FEATURE_BYTES
         if (not _movie_details(path, current.name, current.size, current.extension)
@@ -460,7 +465,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             return _mismatch()
         if result and result.status:
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
-            if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
+            if dest and (not media or identity.matches(result, media, source=path)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
                 evidence[fid] = _span(result, dest)
                 if media:
                     journal.matched(result)
@@ -642,8 +647,15 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             if checking and row:
                 journal.blocked = "previous_plan"
                 readonly = True
+            legacy = False
             if row and row[0] != request:
-                return {"state": "scope"}
+                # A pre-layout plan may be reconciled, never expanded or replayed.
+                if not media or "layout" not in media:
+                    return {"state": "scope"}
+                original = {k: v for k, v in media.items() if k != "layout"}
+                if json.loads(row[0]) != [*binding[:4], original, payload["parent"]]:
+                    return {"state": "scope"}
+                legacy = readonly = True
             if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
                     or db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
                 return {"state": "uncertain"}
@@ -686,8 +698,8 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     if review:
                         readonly = True
             # A frozen movie plan never grows. Follow its exact sources only.
-            refresh = not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
-            listing = {} if movie and refresh else None
+            refresh = not legacy and not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
+            listing = {} if media and refresh else None
             if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
                              (db, key, media) if media else None, journal.selection, listing=listing)
@@ -712,8 +724,18 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                  or any(previously_excluded(Path(p)) for p, _ in files))):
                         readonly = True
                         journal.blocked = "filtered"
-            if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):
-                return {"state": "scope"}
+            if media and not movie:
+                from .series import select
+                eligible = select(files, media)
+                if journal.selection and len(eligible) != len(files):
+                    journal.selection.update(selected=len(eligible),
+                                             excluded=max(0, journal.selection["candidates"] - len(eligible)))
+                # Never shrink a frozen manifest, or turn an old refusal into a dispatch.
+                old_ticket = not row and not _MOVIE_RULES_LOADED < expires - 3600 <= now
+                if (not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible))
+                        or old_ticket and any(identity.source_conflict(p, media) for p, _ in files)):
+                    return {"state": "scope"}
+                files = eligible
             # Reuse MP reads only within this single observation. A later retry
             # checks again, as do native admission and the post-call proof.
             observed_status = {}

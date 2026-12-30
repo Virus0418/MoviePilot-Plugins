@@ -99,7 +99,7 @@ class Selection:
         small = item.size * 20 < peak
         # Check extras before the episode shortcut. A sample can contain
         # exactly the same title and episode as its main feature.
-        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片)(?:$|[ ._\-])', path.stem)
+        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片|花絮|预告片|预告)(?:$|[ ._\-])', path.stem)
         if clip and not any(_name(clip[1]) in title for title in self.titles):
             return False
         # MP's video planner requires an episode. Preserve bare episode

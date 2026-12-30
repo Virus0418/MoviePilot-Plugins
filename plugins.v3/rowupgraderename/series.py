@@ -1,0 +1,110 @@
+"""Classify only ROW-relative source paths, before MP overwrites the parsed season."""
+import re
+from pathlib import Path
+
+from app.domain.metainfo import MetaInfo, MetaInfoPath
+from app.schemas.types import MediaSource
+from . import identity
+
+
+def valid_layout(layout):
+    if not isinstance(layout, dict) or set(layout) != {"size", "positions"}:
+        return False
+    size, positions = layout["size"], layout["positions"]
+    return (type(size) is int and 1 <= size <= 999 and isinstance(positions, list)
+            and (not positions or len(positions) == size)
+            and all(isinstance(p, list) and len(p) == 2 and type(p[0]) is type(p[1]) is int
+                    and 0 <= p[0] <= 99999 and 1 <= p[1] <= 99999 for p in positions)
+            and len(set(map(tuple, positions))) == len(positions)
+            and (not any(s == 0 for s, _ in positions) or all(s == 0 and e > size for s, e in positions)))
+
+
+def _labels(part):
+    labels = set(identity._seasons([part]))
+    for start, end in re.findall(r"(?i)(?<![a-z0-9])s(\d{1,3})[-~]s?(\d{1,3})(?![a-z0-9])", part):
+        labels.update((int(start), int(end)))
+    # The path parser can default an unmarked episode to season one.
+    # Only ask for a Chinese ordinal when the component actually says 季.
+    for text in re.findall(r"第[零〇一二两三四五六七八九十百]+季", part):
+        season = MetaInfo(title=text).begin_season
+        if season is not None:
+            labels.add(season)
+    return labels
+
+
+def _source(path, media):
+    parts = identity._parts(path)
+    if not parts or identity.lane(Path(*parts)):
+        return None
+    if any(re.fullmatch(r"(?i)extras?|samples?|trailers?|花絮|预告片?|广告", p) for p in parts[:-1]):
+        return None
+    labels = [_labels(part) for part in parts]
+    seasons = set().union(*(s for s in labels if len(s) == 1))
+    packages = [s for s in labels[:-1] if len(s) > 1]
+    if (len(labels[-1]) > 1 or len(seasons) > 1
+            or any(seasons and not seasons <= group for group in packages)):
+        return None
+    leaf = MetaInfo(title=Path(path).stem)
+    full = MetaInfoPath(Path("/", *parts), force_video=True)
+    if any(m.media_source == MediaSource.TMDB and m.media_id and str(m.media_id) != media["tmdb_id"]
+           for m in (leaf, full)):
+        return None
+    first = leaf.begin_episode or full.begin_episode
+    last = leaf.end_episode or full.end_episode or first
+    season = next(iter(seasons), None)
+    if not first or last < first:
+        return None
+    layout = media.get("layout", {})
+    positions = layout.get("positions", [])
+    if season == media["season"] and (not positions or first <= layout["size"]):
+        return "local", first, last
+    if positions and (season or season is None and first > layout["size"]):
+        # A bare absolute number must identify just one source coordinate.
+        local = [i for i, (s, n) in enumerate(positions, 1)
+                 if (season is None or s == season) and first <= n <= last]
+        if (len(local) == last - first + 1 and local[-1] - local[0] == last - first
+                and len({positions[i - 1][0] for i in local}) == 1
+                and [positions[i - 1][1] for i in local] == list(range(first, last + 1))):
+            return "mapped", local[0], local[-1]
+    if season == media["season"]:
+        return "local", first, last
+    if season is not None or packages:
+        return None
+    return "bare", first, last
+
+
+def select(files, media):
+    if "numbering" in media:
+        return [pair for pair in files if not identity.source_conflict(pair[0], media)]
+    sources = [(pair, _source(pair[0], media)) for pair in files]
+    size = media.get("layout", {}).get("size")
+    bare = sorted(span[1:] for _, span in sources if span and span[0] == "bare")
+    # A continuous unlabelled run crossing a known season boundary could be
+    # absolute numbering. Neither ordering nor a quota identifies its files.
+    mixed = any(not span or span[0] == "mapped" for _, span in sources)
+    end = 0
+    for first, last in bare:
+        if first > end + 1:
+            break
+        end = max(end, last)
+    ambiguous = mixed or (size and end > size)
+    return [pair for pair, span in sources if span and not (ambiguous and span[0] == "bare")]
+
+
+def mapped_span(path, media):
+    if not media.get("layout", {}).get("positions"):
+        return None
+    span = _source(path, media)
+    if not span or span[0] != "mapped":
+        return None
+    return [media["season"], span[1], span[2]]
+
+
+def mapped_meta(path, media):
+    span = mapped_span(path, media)
+    if not span:
+        return None
+    meta = MetaInfoPath(Path(path), force_video=True)
+    meta.set_season(media["season"])
+    meta.set_episode_list(list(range(span[1], span[2] + 1)))
+    return meta

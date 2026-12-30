@@ -184,7 +184,7 @@ def _histories(rows, host, version, config, wash, scopes, require_partial=False)
                 continue
             if not row.status or host.pending(path):
                 return False
-            if bound and fid in media and not matches(row, bound[0]):
+            if bound and fid in media and not matches(row, bound[0], source=path):
                 return False
             dest_item = row.dest_fileitem or {}
             target = dest_item.get("path") or getattr(row, "dest", None)
