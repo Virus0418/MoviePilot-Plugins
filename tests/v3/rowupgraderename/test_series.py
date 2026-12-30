@@ -204,6 +204,66 @@ class SeriesTests(TestCase):
                              [[2, n, n] for n in range(1, 9)])
             self.assertFalse(select([files[3 if positions[0][0] == 2 else 4]], self.t.media))
 
+    def test_sibling_source_cannot_complete_a_clipped_or_sparse_request(self):
+        t = self.t
+        layout = t.media["layout"]
+        layout["positions"] = [[2, i] for i in range(5, 13)]
+        for n in range(1, 5):
+            t.add(f"Show.S02E{n:02}", 500, False)
+        for conflicts in (None, [[0, i] for i in range(1, 5)] + [[2, i] for i in range(1, 9)]):
+            if conflicts:
+                layout["conflicts"] = conflicts
+            self.assertEqual(self.h.send(episodes=[1])["state"], "scope")
+            self.assertEqual(self.h.send(episodes=[1, 2, 3, 4])["state"], "scope")
+            self.assertNotIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
+            t.dispatch.assert_not_called()
+        for n in range(9, 13):
+            t.add(f"Show.S02E{n:02}", 500)
+        self.assertEqual(self.h.send()["total"], 4)
+        self.assertEqual([c.kwargs["meta"].begin_episode for c in t.dispatch.call_args_list], [5, 6, 7, 8])
+        t.c.succeed(t.real)
+        history = self.h.records.get_by_src.side_effect
+
+        def mapped(path, storage):
+            row = history(path, storage)
+            if row:
+                row.dest_fileitem["path"] = f"/library/Show.S02E{int(path[-6:-4])-4:02}.mkv"
+            return row
+
+        self.h.records.get_by_src.side_effect = mapped
+        t.c.restart()
+        reply = self.h.send()
+        self.assertEqual((reply["completed"], reply["cms"]), (4, "waiting"))
+        self.assertEqual(t.dispatch.call_count, 4)
+        t.c.notify.assert_not_called()
+
+    def test_cross_season_and_unlabelled_ambiguity_require_independent_evidence(self):
+        from app.plugins.rowupgraderename.series import select, valid_layout
+        t = self.t
+        t.media["layout"].update(positions=[[2, n] for n in range(1, 5)] + [[3, n] for n in range(1, 5)],
+                                 conflicts=[[3, 1], [0, 1]])
+        for label in ("Show.S03E01", "E01"):
+            self.assertFalse(select([(t.pack.path + "/" + label + ".mkv", "1")], t.media))
+        for conflicts in ([], [[True, 1]], [[1, 0]], [[2, 1], [2, 1]], "bad"):
+            self.assertFalse(valid_layout({**t.media["layout"], "conflicts": conflicts}))
+
+    def test_direct_coordinates_with_group_require_exact_receipts(self):
+        t = self.t
+        t.media["layout"].update(positions=[[1, n] for n in range(9, 17)])
+        t.add("Show.S02E01", 500)
+        self.assertEqual(self.h.send()["total"], 1)
+        t.c.succeed(t.real)
+        history = self.h.records.get_by_src.side_effect
+
+        def wrong(path, storage):
+            row = history(path, storage)
+            row.dest_fileitem["path"] = "/library/Show.S02E02.mkv"
+            return row
+
+        self.h.records.get_by_src.side_effect = wrong
+        self.assertEqual(self.h.send().get("reason"), "history_mismatch")
+        t.c.notify.assert_not_called()
+
     def test_duplicate_bare_episode_cannot_fall_back_to_local(self):
         self.t.media["layout"]["positions"] = [[s, n] for s in (1, 3) for n in range(9, 13)]
         for n in range(9, 13):

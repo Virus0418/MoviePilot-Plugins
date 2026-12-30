@@ -7,16 +7,25 @@ from app.schemas.types import MediaSource
 from . import identity
 
 
+def _pairs(rows):
+    return (isinstance(rows, list)
+            and all(isinstance(p, list) and len(p) == 2 and type(p[0]) is type(p[1]) is int
+                    and 0 <= p[0] <= 99999 and 1 <= p[1] <= 99999 for p in rows)
+            and len(set(map(tuple, rows))) == len(rows))
+
+
 def valid_layout(layout):
-    if not isinstance(layout, dict) or set(layout) != {"size", "positions"}:
+    if not isinstance(layout, dict) or set(layout) - {"conflicts"} != {"size", "positions"}:
         return False
     size, positions = layout["size"], layout["positions"]
-    return (type(size) is int and 1 <= size <= 999 and isinstance(positions, list)
-            and (not positions or len(positions) == size)
-            and all(isinstance(p, list) and len(p) == 2 and type(p[0]) is type(p[1]) is int
-                    and 0 <= p[0] <= 99999 and 1 <= p[1] <= 99999 for p in positions)
-            and len(set(map(tuple, positions))) == len(positions)
-            and (not any(s == 0 for s, _ in positions) or all(s == 0 and e > size for s, e in positions)))
+    if not (type(size) is int and 1 <= size <= 999 and _pairs(positions)
+            and (not positions or len(positions) == size)):
+        return False
+    if "conflicts" in layout:
+        conflicts = layout["conflicts"]
+        return bool(positions and all(s > 0 for s, _ in positions)
+                    and _pairs(conflicts) and 1 <= len(conflicts) <= 128)
+    return not any(s == 0 for s, _ in positions) or all(s == 0 and e > size for s, e in positions)
 
 
 def _labels(part):
@@ -63,18 +72,33 @@ def _source(path, media):
         # contain that episode. A range must resolve in full and in order.
         local = [i for i, (s, n) in enumerate(positions, 1)
                  if (season is None or s == season) and first <= n <= last]
+        conflicts = layout.get("conflicts", [])
+        disputed = any(s == (season or 0) and first <= n <= last for s, n in conflicts)
+        if "conflicts" not in layout and season and season != media["season"] and local:
+            # In an old projection, two source seasons can share the same
+            # labels. A foreign label alone cannot prove the release scheme.
+            disputed = any(s != season and first <= n <= last for s, n in positions)
+        if disputed and (season is None or not local):
+            # Another season owns this source. Its display label is not proof
+            # that this download has already been renumbered.
+            return None
         if local:
             if (len(local) != last - first + 1 or local[-1] - local[0] != last - first
                     or len({positions[i - 1][0] for i in local}) != 1
                     or [positions[i - 1][1] for i in local] != list(range(first, last + 1))):
                 return None
-            if season in (None, media["season"]) and first <= layout["size"]:
-                if first == local[0]:
+            if disputed or season in (None, media["season"]) and first <= layout["size"]:
+                if not disputed and first == local[0]:
                     return ("local" if season else "bare"), first, last
                 # Same label, different display episode. Only corroborating
                 # source coordinates in this release can settle the numbering.
                 return "overlap", local[0], local[-1]
             return "mapped", local[0], local[-1]
+        # Older ROW supplied only the selected season. Missing source rows
+        # in a shifted season cannot authorize a same-number fallback.
+        if "conflicts" not in layout and any(s == media["season"] and n != i
+                                             for i, (s, n) in enumerate(positions, 1)):
+            return None
     if season == media["season"]:
         return "local", first, last
     if season is not None or packages:
@@ -143,10 +167,9 @@ def select(files, media):
 def mapped_span(path, media):
     if not media.get("layout", {}).get("positions"):
         return None
+    # Direct labels in a grouped release must also prove their exact target.
     span = _source(path, media)
-    if not span or span[0] not in ("mapped", "overlap"):
-        return None
-    return [media["season"], span[1], span[2]]
+    return [media["season"], span[1], span[2]] if span else None
 
 
 def mapped_meta(path, media):
