@@ -37,6 +37,7 @@ class JournalTests(TestCase):
             row.status = success
             if not success:
                 row.media_id = self.t.media["tmdb_id"]
+                self.t.delegated.add((self.c.key, video.fileid))
             reply = self.h.send(mode="observe")
             self.assertEqual(reply["state"], state)
             event = reply["diagnostics"][-1]

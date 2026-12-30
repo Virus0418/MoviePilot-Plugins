@@ -32,6 +32,11 @@ def install(owner):
                 return False
             return original(self, storage, event_path, *args, **kwargs)
 
+        from .origin import hooks
+        wrappers = [(cls, name, wrap(getattr(cls, name))) for cls, name, wrap in hooks()]
+        for cls, name, fn in wrappers:
+            setattr(cls, name, fn)
+        guarded._row_hooks = wrappers
         guarded._row_lanes = True
         guarded._row_owners = WeakSet([owner])
         TransferDispatcher.handle_file = guarded
@@ -45,6 +50,9 @@ def uninstall(owner):
             fn._row_owners.discard(owner)
             if not fn._row_owners:
                 TransferDispatcher.handle_file = fn.__wrapped__
+                for cls, name, wrapper in getattr(fn, "_row_hooks", ()):
+                    if getattr(cls, name) is wrapper:
+                        setattr(cls, name, wrapper.__wrapped__)
 
 
 def _numbering(value):

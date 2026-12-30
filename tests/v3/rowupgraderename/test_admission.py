@@ -13,7 +13,7 @@ GANTZ = "[www.sdy4.net]杀戮都市：O.Gantz.O.2016.BluRay.1080p.x264.DTS-HD.MA
 
 
 class AdmissionTests(TestCase):
-    def setUp(self):
+    def setUp(self, *, synthetic_receipts=True):
         self.f = fixture.ReceiptTests()
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()
@@ -23,10 +23,18 @@ class AdmissionTests(TestCase):
         self.dispatch = self.patch("app.chain.transfer.facade.TransferChain").return_value.do_transfer
         self.dispatch.return_value = (True, "ok")
         self.queued = set()
+        self.delegated = set()
         def admit(**kwargs):
             if self.dispatch.return_value[0]:
                 self.queued.add(kwargs["fileitem"].path)
+                self.delegated.add((self.h.payload["key"], kwargs["fileitem"].fileid))
             return self.dispatch.return_value
+        if synthetic_receipts:
+            # Only calls admitted by this fake MP can supply matching receipts.
+            self.enterContext(mock.patch("app.plugins.rowupgraderename.organize.Host.owns",
+                                         side_effect=lambda db, key, fid, row: (key, fid) in self.delegated))
+            self.enterContext(mock.patch("app.plugins.rowupgraderename.organize.Host.admitted",
+                                         side_effect=lambda db, key, fid, task: bool(task and (key, fid) in self.delegated)))
         self.dispatch.side_effect = admit
         self.h.in_queue.side_effect = lambda storage, src_path: (
             "queued" if src_path in self.queued and not self.c.history(src_path, storage) else None)
@@ -340,9 +348,9 @@ class AdmissionTests(TestCase):
         self.assertTrue(offer["history_only"])
         self.assertNotIn("retryable", offer)
         self.assertEqual(offer["movie_files"], [["789", self.pack.name + "/Already.Moved.mkv"]])
-        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
-        self.f.expire()
-        self.c.notify.assert_called_once()
+        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
+        self.c.notify.assert_not_called()
         self.dispatch.assert_not_called()
 
     def test_unnamed_moved_feature_requires_size_and_original_confirmation(self):
@@ -360,9 +368,9 @@ class AdmissionTests(TestCase):
         self.assertTrue(offer["history_only"])
         self.assertEqual(offer["movie_files"], [["789", "Films/001.mkv"]])
         self.assertFalse(self.h.plugin._quiet)
-        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["state"], "done")
-        self.f.expire()
-        self.c.notify.assert_called_once()
+        self.assertEqual(self.h.send(mode="observe", movie_files=offer["movie_files"])["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
+        self.c.notify.assert_not_called()
         self.dispatch.assert_not_called()
 
     def test_moved_extras_never_claim_success_or_enable_sibling_retry(self):
@@ -428,7 +436,7 @@ class AdmissionTests(TestCase):
         self.dispatch.assert_not_called()
         self.c.notify.assert_not_called()
 
-    def test_intercepted_feature_only_settles_after_exact_read_only_confirmation(self):
+    def test_intercept_and_confirmation_do_not_prove_admission(self):
         from app.plugins.rowupgraderename import receipts
         files = self.retry_fixture()
         video, = self.real
@@ -442,14 +450,14 @@ class AdmissionTests(TestCase):
         self.h.payload.pop("retry_since")
         self.assertEqual(self.h.send(movie_files=[["999", files[0][1]]])["reason"], "history_mismatch")
         self.assertFalse(self.h.plugin._quiet)
-        self.assertEqual(self.h.send(movie_files=files)["state"], "done")
-        self.f.expire()
+        self.assertEqual(self.h.send(movie_files=files)["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
         self.c.restart()
-        self.assertEqual(self.h.send()["cms"], "accepted")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
         self.dispatch.assert_not_called()
-        self.c.notify.assert_called_once()
+        self.c.notify.assert_not_called()
 
-    def test_visible_history_waits_for_row_before_freezing_or_notifying(self):
+    def test_visible_history_without_delegation_never_notifies(self):
         files = self.retry_fixture()
         self.c.succeed(self.real)
         for _ in range(2):
@@ -465,11 +473,11 @@ class AdmissionTests(TestCase):
         with closing(sqlite3.connect(self.database)) as db:
             self.assertFalse(db.execute("SELECT files FROM jobs").fetchall())
         self.c.notify.assert_not_called()
-        self.assertEqual(self.h.send(movie_files=files)["state"], "done")
-        self.f.expire()
+        self.assertEqual(self.h.send(movie_files=files)["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
         self.c.restart()
-        self.assertEqual(self.h.send()["cms"], "accepted")
-        self.c.notify.assert_called_once()
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
+        self.c.notify.assert_not_called()
         self.dispatch.assert_not_called()
         self.chain.recognize_media.assert_not_called()
         self.chain.recognize_by_meta.assert_not_called()
@@ -495,9 +503,9 @@ class AdmissionTests(TestCase):
         self.assertEqual(self.h.send(movie_files=files)["dispatch"], "pending")
         self.assertFalse(self.h.plugin._quiet)
         self.c.succeed(self.real)
-        self.assertEqual(self.h.send()["state"], "done")
-        self.f.expire()
-        self.c.notify.assert_called_once()
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
+        self.assertFalse(self.h.plugin._quiet)
+        self.c.notify.assert_not_called()
         self.dispatch.assert_not_called()
 
     def test_protocol_guards_all_movie_commands_before_reading_sources(self):
@@ -546,7 +554,7 @@ class AdmissionTests(TestCase):
         self.c.notify.assert_called_once()
         self.dispatch.assert_called_once()
 
-    def test_observe_after_missing_only_claims_history(self):
+    def test_observe_after_missing_does_not_claim_native_history(self):
         self.package()
         self.assertEqual(self.h.send()["state"], "missing")
         self.add("Different.Title.2017.2160p", 12_000_000_000)
@@ -554,7 +562,7 @@ class AdmissionTests(TestCase):
         self.h.payload.update(mode="observe")
         self.assertEqual(self.h.send(), {"state": "missing", "dispatch": "not_sent", "protocol": 4})
         self.c.succeed(self.real)
-        self.assertEqual(self.h.send()["state"], "done")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
         self.dispatch.assert_not_called()
 
     def retry_fixture(self):
@@ -656,7 +664,7 @@ class AdmissionTests(TestCase):
         self.h.records.get_by_src.assert_called_once()
         self.h.in_queue.assert_called_once()
         self.c.succeed(self.real)
-        self.assertEqual(self.h.send()["state"], "done")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
         self.dispatch.assert_not_called()
 
     def test_unknown_or_declined_retry_cannot_be_replayed(self):

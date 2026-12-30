@@ -99,6 +99,8 @@ def inspect(db, database, plugin, host, wash, request, version, journal):
         if not valid_path(path, fid, lane) or occupied(db, key, fid):
             return {"state": "changed"}
         prior = host.history.get_by_src(path, storage="u115")
+        if prior and not host.owns(db, key, fid, prior):
+            return {"state": "changed"}
         result = status(host, path, fid, lane, media, prior, last, version, upgrade)
         if result:
             if result["state"] == "done":
@@ -141,6 +143,8 @@ def inspect(db, database, plugin, host, wash, request, version, journal):
         return {"state": "changed"}
     selected = [[fid, str(Path(path).relative_to(lane))]]
     history = host.history.get_by_src(path, storage="u115")
+    if history and not host.owns(db, key, fid, history):
+        return {"state": "changed"}
     result = status(host, path, fid, lane, media, history, last, version, upgrade)
     if result:
         return result
@@ -215,8 +219,12 @@ def inspect(db, database, plugin, host, wash, request, version, journal):
     task = getattr(history, "transfer_task_id", None)
     journal.called += 1
     journal.started = int(time.time())
-    ok = host.retry_failed(task) if task else identity.dispatch(current, media)
+    from .origin import delegation
+    with delegation(db, key, current):
+        ok = host.retry_failed(task) if task else identity.dispatch(current, media)
     admitted = host.pending(path)
+    if not host.admitted(db, key, fid, admitted):
+        admitted = None
     outcome = "declined" if ok is False else "accepted" if ok is True and admitted else "unknown"
     with db:
         db.execute("UPDATE manual_attempts SET outcome=?,task=? WHERE grant=?", (outcome, admitted, grant))

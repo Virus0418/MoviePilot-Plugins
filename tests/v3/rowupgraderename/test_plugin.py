@@ -66,7 +66,7 @@ class PluginTests(TestCase):
                 ok, reason = manager.install_local_raw("RowUpgradeRename", entry["repo_url"])
                 self.assertTrue(ok, reason)
                 installed = Path(directory) / "rowupgraderename" / "__init__.py"
-                for name in ("admission.py", "journal.py", "page.py", "movie_labels.py"):
+                for name in ("admission.py", "journal.py", "page.py", "movie_labels.py", "origin.py"):
                     self.assertEqual(installed.with_name(name).read_bytes(), (entry["path"] / name).read_bytes())
                 self.assertEqual(installed.with_name("movie_identity.py").read_bytes(),
                                  (entry["path"] / "movie_identity.py").read_bytes())

@@ -193,7 +193,9 @@ class IdentityTests(TestCase):
         self.h.records.get_by_src.return_value=NS(src_fileitem={"fileid": self.video.fileid}, status=True,
             type="电视剧", media_source="themoviedb",media_id="34307",
             dest_fileitem={"path":"/库/Shameless S04E06"+_version(self.video.fileid)+".mkv"})
-        self.assertEqual(self.h.send()["state"],"done")
+        self.assertEqual(self.h.send()["reason"], "history_mismatch")
+        with patch("app.plugins.rowupgraderename.organize.Host.owns", return_value=True):
+            self.assertEqual(self.h.send()["state"],"done")
         self.call.assert_called_once()
 
     def test_wrong_season_in_pack(self):

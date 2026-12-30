@@ -160,7 +160,7 @@ class ManualMovie(TestCase):
         self.assertEqual(self.send(**offer)["state"], "pending")
         self.t.queued.clear()
         self.t.c.succeed([self.video])
-        self.assertEqual(self.send(**offer)["state"], "done")
+        self.assertEqual(self.send(**offer)["state"], "changed")
         self.t.dispatch.assert_not_called()
         self.t.c.notify.assert_not_called()
 
