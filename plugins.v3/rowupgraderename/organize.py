@@ -364,6 +364,26 @@ def _retry_block(db, key, fid, history, pending):
     return None
 
 
+def _series_closed(db, key, known):
+    """A directory can grow while waiting for coverage, not after settlement."""
+    from .receipts import covered
+    selection = None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='cms_parts'").fetchone():
+        batch = db.execute("""SELECT p.ready,d.batch,s.selection FROM cms_parts p
+                              LEFT JOIN cms_delivery d ON d.batch=p.batch
+                              LEFT JOIN receipt_scope s ON s.id=p.id WHERE p.id=?""", (key,)).fetchone()
+        if batch:
+            if batch[0] < 0 or batch[1]:
+                return True
+            selection = batch[2]
+    row = db.execute("SELECT evidence FROM progress WHERE id=?", (key,)).fetchone()
+    evidence = json.loads(row[0]) if row else {}
+    failed = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
+    if any(fid not in evidence and fid not in failed for _, fid in known):
+        return False
+    return not selection or not evidence or covered(selection, evidence.values())
+
+
 def _mismatch():
     return {"state": "uncertain", "dispatch": "unknown", "reason": "history_mismatch"}
 
@@ -442,6 +462,11 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
 def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False, listing=None):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
+    if evidence and media and media.get("layout", {}).get("positions"):
+        from .series import mapped_span
+        for path, fid in files:
+            if fid in evidence and (expected := mapped_span(path, media)) and evidence[fid] != expected:
+                return _mismatch()
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
     deadline = time.monotonic() + 5
     previous = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
@@ -697,8 +722,11 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         return _mismatch()
                     if review:
                         readonly = True
-            # A frozen movie plan never grows. Follow its exact sources only.
-            refresh = not legacy and not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
+            closed = row and media and not movie and _series_closed(db, key, known)
+            if closed:
+                readonly = True
+            # Frozen plans only follow their original source IDs.
+            refresh = not closed and not legacy and not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
             listing = {} if media and refresh else None
             if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
@@ -731,10 +759,16 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     journal.selection.update(selected=len(eligible),
                                              excluded=max(0, journal.selection["candidates"] - len(eligible)))
                 # Never shrink a frozen manifest, or turn an old refusal into a dispatch.
-                old_ticket = not row and not _MOVIE_RULES_LOADED < expires - 3600 <= now
-                if (not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible))
-                        or old_ticket and any(identity.source_conflict(p, media) for p, _ in files)):
+                if not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible)):
                     return {"state": "scope"}
+                # 1.8.1 could extend open directories, but would never admit
+                # additions from a now mixed listing. Preserve that boundary.
+                if (not _MOVIE_RULES_LOADED < expires - 3600 <= now
+                        and (not row or "layout" not in media)
+                        and any(identity.source_conflict(p, media) for p, _ in files)):
+                    if not row:
+                        return {"state": "scope"}
+                    eligible, readonly = known, True
                 files = eligible
             # Reuse MP reads only within this single observation. A later retry
             # checks again, as do native admission and the post-call proof.

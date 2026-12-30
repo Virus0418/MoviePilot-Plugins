@@ -56,15 +56,22 @@ def _source(path, media):
         return None
     layout = media.get("layout", {})
     positions = layout.get("positions", [])
-    if season == media["season"] and (not positions or first <= layout["size"]):
-        return "local", first, last
-    if positions and (season or season is None and first > layout["size"]):
-        # A bare absolute number must identify just one source coordinate.
+    if positions and season != 0:
+        # A numeric match is not a coordinate when multiple source seasons
+        # contain that episode. A range must resolve in full and in order.
         local = [i for i, (s, n) in enumerate(positions, 1)
                  if (season is None or s == season) and first <= n <= last]
-        if (len(local) == last - first + 1 and local[-1] - local[0] == last - first
-                and len({positions[i - 1][0] for i in local}) == 1
-                and [positions[i - 1][1] for i in local] == list(range(first, last + 1))):
+        if local:
+            if (len(local) != last - first + 1 or local[-1] - local[0] != last - first
+                    or len({positions[i - 1][0] for i in local}) != 1
+                    or [positions[i - 1][1] for i in local] != list(range(first, last + 1))):
+                return None
+            if season in (None, media["season"]) and first <= layout["size"]:
+                if first == local[0]:
+                    return ("local" if season else "bare"), first, last
+                # Same label, different display episode. Only corroborating
+                # source coordinates in this release can settle the numbering.
+                return "overlap", local[0], local[-1]
             return "mapped", local[0], local[-1]
     if season == media["season"]:
         return "local", first, last
@@ -78,6 +85,23 @@ def select(files, media):
         return [pair for pair in files if not identity.source_conflict(pair[0], media)]
     sources = [(pair, _source(pair[0], media)) for pair in files]
     size = media.get("layout", {}).get("size")
+    if media.get("layout", {}).get("positions"):
+        spans = [span for _, span in sources if span]
+        anchored = any(kind == "mapped" for kind, _, _ in spans)
+        if not anchored and any(kind == "overlap" for kind, _, _ in spans):
+            return []
+        # Do this before saving or dispatching even the first file. An
+        # original coordinate and a local copy may claim the same target.
+        targets = set()
+        for kind, first, last in spans:
+            if kind in ("mapped", "overlap"):
+                episodes = range(first, last + 1)
+                if not targets.isdisjoint(episodes):
+                    return []
+                targets.update(episodes)
+        if any(kind == "local" and any(first <= n <= last for n in targets)
+               for kind, first, last in spans):
+            return []
     bare = sorted(span[1:] for _, span in sources if span and span[0] == "bare")
     # A continuous unlabelled run crossing a known season boundary could be
     # absolute numbering. Neither ordering nor a quota identifies its files.
@@ -95,7 +119,7 @@ def mapped_span(path, media):
     if not media.get("layout", {}).get("positions"):
         return None
     span = _source(path, media)
-    if not span or span[0] != "mapped":
+    if not span or span[0] not in ("mapped", "overlap"):
         return None
     return [media["season"], span[1], span[2]]
 

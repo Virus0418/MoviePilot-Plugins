@@ -191,3 +191,58 @@ class SeriesTests(TestCase):
         self.assertEqual(self.h.send()["total"], 1)
         meta = t.dispatch.call_args.kwargs["meta"]
         self.assertEqual((meta.begin_season, meta.begin_episode), (2, 2))
+
+    def test_verified_group_crosses_local_numbering_in_both_directions(self):
+        from app.plugins.rowupgraderename.series import mapped_span, select
+        for positions in ([[1, n] for n in range(9, 13)] + [[2, n] for n in range(1, 5)],
+                          [[2, n] for n in range(5, 13)]):
+            self.t.media["layout"]["positions"] = positions
+            files = [(self.t.pack.path + f"/Show.S{s:02}E{n:02}.mkv", str(i))
+                     for i, (s, n) in enumerate(positions, 1)]
+            self.assertEqual(select(files, self.t.media), files)
+            self.assertEqual([mapped_span(path, self.t.media) for path, _ in files],
+                             [[2, n, n] for n in range(1, 9)])
+            self.assertFalse(select([files[3 if positions[0][0] == 2 else 4]], self.t.media))
+
+    def test_duplicate_bare_episode_cannot_fall_back_to_local(self):
+        self.t.media["layout"]["positions"] = [[s, n] for s in (1, 3) for n in range(9, 13)]
+        for n in range(9, 13):
+            self.t.add(f"E{n:02}", 500)
+        self.assertEqual(self.h.send()["state"], "scope")
+        self.t.dispatch.assert_not_called()
+
+    def test_mapped_and_local_target_collision_stops_before_first_call(self):
+        self.t.media["layout"]["positions"] = [[1, n] for n in range(9, 17)]
+        self.t.add("Show.S01E09-E10", 500)
+        self.t.add("Show.S02E02", 500)
+        self.assertEqual(self.h.send()["state"], "scope")
+        self.t.dispatch.assert_not_called()
+
+    def test_open_old_directory_accepts_legal_late_episode_but_not_newly_eligible_mix(self):
+        t = self.t
+        t.media.pop("layout")
+        t.add("Show.S02E01", 500)
+        self.assertEqual(self.h.send()["total"], 1)
+        t.c.restart()
+        with mock.patch("app.plugins.rowupgraderename.organize._MOVIE_RULES_LOADED", t.f.now):
+            t.add("Show.S02E02", 500)
+            self.assertEqual(self.h.send(mode="advance")["total"], 2)
+            t.add("Show.S02E03", 500)
+            t.add("Show.S01E04", 500)
+            self.assertEqual(self.h.send(mode="advance")["total"], 2)
+        self.assertEqual(t.dispatch.call_count, 2)
+
+    def test_settled_ticket_does_not_expand_after_restart(self):
+        t = self.t
+        t.media.pop("layout")
+        self.h.payload["episodes"] = [1]
+        t.add("Show.S02E01", 500)
+        self.h.send()
+        t.finish()
+        t.c.restart()
+        t.add("Show.S02E02", 500)
+        for mode in ("advance", "submit", "observe"):
+            reply = self.h.send(mode=mode)
+            self.assertEqual((reply["state"], reply["total"]), ("done", 1))
+        t.dispatch.assert_called_once()
+        t.c.notify.assert_called_once()
