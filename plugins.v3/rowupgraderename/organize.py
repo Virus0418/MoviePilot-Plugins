@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from app.sdk.config import settings
 from . import _MOVIE_RULES_LOADED, identity
-from .journal import Journal
+from .journal import Journal, season_origin
 from .protocol import PROTOCOL, compatible
 
 _GUARD = Lock()
@@ -150,7 +150,7 @@ def _moved(host, root, ids, directories=None, movie=None):
     return found
 
 
-def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None, *, listing=None, renamed=None):
+def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=None, admission=None, stats=None, *, listing=None, renamed=None, review=False):
     root = Path(folder.path)
     movie = admission[2] if admission and admission[2]["kind"] == "movie" else None
     pending, files, visited = [(folder, root, 0)], [], set()
@@ -178,7 +178,7 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
                     or path.name != item.name or not _NUMBER.fullmatch(fid)
                     or path.is_relative_to(wash) != upgrade):
                 return "scope"
-            if movie:
+            if admission:
                 parent_id = getattr(item, "parent_fileid", None)
                 if (item.type not in ("file", "dir") or fid in identifiers or identity.lane(path.relative_to(root))
                         or parent_id and str(parent_id) != str(parent.fileid)):
@@ -277,7 +277,7 @@ def _plan(host, folder, selected, upgrade, wash, known, observed=None, receipt=N
             files.clear()
         if stats is not None:
             stats.update(candidates=count, excluded=count, selected=0)
-        files.extend(select(*admission, candidates, known, stats=stats))
+        files.extend(select(*admission, candidates, known, stats=stats, review=review))
         if movie:
             accepted = {fid for _, fid in files}
             if not prior.keys() <= accepted or (moved and accepted != moved.keys()):
@@ -345,7 +345,7 @@ def _save_plan(db, key, request, files, now):
         db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (key, request, json.dumps(files), now))
 
 
-def _retry_block(db, key, fid, history, pending):
+def _retry_block(db, key, fid, history, pending, *, series=False):
     """A missing plan is meaningful only alongside an intact ledger and MP reads."""
     if db.execute("""SELECT 1 FROM sent WHERE id=? OR fid=?
                      UNION ALL SELECT 1 FROM deferred WHERE id=? OR fid=?
@@ -355,13 +355,79 @@ def _retry_block(db, key, fid, history, pending):
                      UNION ALL SELECT 1 FROM media_sizes WHERE id=?
                      UNION ALL SELECT 1 FROM receipt_scope WHERE id=?
                      UNION ALL SELECT 1 FROM source_moves WHERE fid=? LIMIT 1""",
-                  (key, fid, key, fid, key, fid, key, key, fid, key, key, fid)).fetchone():
+                  (key, fid, key, fid, key, fid, key, key, fid, None if series else key, key, fid)).fetchone():
         return "prior_claim"
     if history:
         return "prior_history"
     if pending:
         return "in_queue"
     return None
+
+
+def _season_digest(payload, *, review=False):
+    fields = ("key", "folder", "ids", "upgrade", "parent", "media", "submitted", "expires", "batch", "season", "episodes")
+    if review:
+        fields += ("mode",)
+    return sha256(json.dumps([payload.get(k) for k in fields], sort_keys=True).encode()).hexdigest()
+
+
+def _closed_release(db, host, payload, listing, files):
+    """A partial listing or an excluded video cannot certify an entire release."""
+    from .cms_sync import _complete
+    from .series import _labels
+    batch, ids = payload["batch"], payload["ids"]
+    inventory = {fid: (p, size) for fid, (_, p, size, kind) in listing.items() if kind == "file"}
+    videos = {fid for fid, (p, _) in inventory.items() if Path(p).suffix.lower() in settings.RMT_MEDIAEXT}
+    seasons = [_labels(Path(p).name) for p, _ in files]
+    conflicts = {s for s, _ in payload["media"].get("layout", {}).get("conflicts", [])}
+    if (not isinstance(batch, dict) or type(batch.get("count")) is not int or batch["count"] != 1
+            or batch.get("digest") != sha256(payload["key"].encode()).hexdigest()
+            or not set(ids) <= listing.keys() or videos != {fid for _, fid in files}
+            or batch.get("bytes") is not None and (type(batch["bytes"]) is not int or batch["bytes"] <= 0)
+            or batch.get("manifest") is not None and not batch["manifest"]
+            or not _complete(batch, inventory, files, ids)
+            or any(batch.get(field) is not None and not _complete({field: batch[field]}, inventory, files, ids)
+                   for field in ("manifest", "bytes"))
+            or any(type(size) is not int or size <= 0 for _, size in inventory.values())
+            or any(len(labels) != 1 or 0 in labels or labels & conflicts for labels in seasons)
+            or len(set().union(*seasons)) != 1):
+        return False
+    if db.execute("""SELECT 1 FROM jobs, json_each(jobs.files) AS file
+                     WHERE json_extract(file.value, '$[1]') IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                  (json.dumps(sorted(videos)),)).fetchone():
+        return False
+    directories = [p for _, p, _, kind in listing.values() if kind == "dir"]
+    if (host.active_under(directories)
+            or any(host.history.list_success_by_src(p, storage="u115", recursive=True) for p in directories)):
+        return False
+    for path, fid in files:
+        current = host.lookup(Path(path))
+        if (not current or current.storage != "u115" or current.type != "file" or current.path != path
+                or str(current.fileid) != fid or current.size != inventory[fid][1]
+                or _retry_block(db, payload["key"], fid, host.history.get_by_src(path, storage="u115"),
+                                host.pending(path), series=True)):
+            return False
+    return True
+
+
+def _series_closed(db, key, known):
+    """A directory can grow while waiting for coverage, not after settlement."""
+    from .receipts import covered
+    selection = None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='cms_parts'").fetchone():
+        batch = db.execute("""SELECT p.ready,d.batch,s.selection FROM cms_parts p
+                              LEFT JOIN cms_delivery d ON d.batch=p.batch
+                              LEFT JOIN receipt_scope s ON s.id=p.id WHERE p.id=?""", (key,)).fetchone()
+        if batch:
+            if batch[0] < 0 or batch[1]:
+                return True
+            selection = batch[2]
+    row = db.execute("SELECT evidence FROM progress WHERE id=?", (key,)).fetchone()
+    evidence = json.loads(row[0]) if row else {}
+    failed = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
+    if any(fid not in evidence and fid not in failed for _, fid in known):
+        return False
+    return not selection or not evidence or covered(selection, evidence.values())
 
 
 def _mismatch():
@@ -392,6 +458,11 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
     if (not current or current.type != "file" or current.storage != "u115"
             or str(current.fileid) != fid or current.path != path):
         return
+    if media and media["kind"] == "tv" and listing is not None:
+        parent, source, size, kind = listing.get(fid, (None,) * 4)
+        if (source != path or kind != "file" or current.name != Path(path).name or current.size != size
+                or getattr(current, "parent_fileid", None) and str(current.parent_fileid) != parent):
+            return
     if media and media["kind"] == "movie":
         from .admission import _FEATURE_BYTES
         if (not _movie_details(path, current.name, current.size, current.extension)
@@ -437,6 +508,11 @@ def _dispatch(db, host, plugin, wash, key, path, fid, expires, media, retry, jou
 def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expires, *, journal, observed_status, cms=False, readonly=False, media=None, retry=False, listing=None):
     row = db.execute("SELECT position,evidence FROM progress WHERE id=?", (key,)).fetchone()
     start, evidence = (row[0], json.loads(row[1])) if row else (0, {})
+    if evidence and media and media.get("layout", {}).get("positions"):
+        from .series import mapped_span
+        for path, fid in files:
+            if fid in evidence and (expected := mapped_span(path, media)) and evidence[fid] != expected:
+                return _mismatch()
     claimed = {r[0] for r in db.execute("SELECT fid FROM sent WHERE id=?", (key,))}
     deadline = time.monotonic() + 5
     previous = {r[0] for r in db.execute("SELECT fid FROM failures WHERE id=?", (key,))}
@@ -460,7 +536,7 @@ def _advance(db, host, plugin, wash, key, files, moved, upgrade, version, expire
             return _mismatch()
         if result and result.status:
             dest = (result.dest_fileitem or {}).get("path") or getattr(result, "dest", None)
-            if dest and (not media or identity.matches(result, media)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
+            if dest and (not media or identity.matches(result, media, source=path)) and (not upgrade or Path(dest).stem.endswith(version(fid))):
                 evidence[fid] = _span(result, dest)
                 if media:
                     journal.matched(result)
@@ -583,7 +659,11 @@ def _handoff(plugin, payload, version, wash, cms, journal):
         if mode in ("manual_check", "manual_submit", "manual_result"):
             from .manual import review
             return review(plugin, host, wash, payload, version, journal)
-        modern = bool(cms and submitted is not None)
+        review = mode == "series_check"
+        certify = payload.get("season_review") is True and media and media["kind"] == "tv" and "batch" in payload
+        if review and not certify:
+            return {"state": "scope"}
+        modern = bool((cms or review) and submitted is not None)
         if modern and "episodes" in payload:
             episodes = payload["episodes"]
             if (not isinstance(episodes, list) or len(episodes) > 10000 or type(payload.get("season")) is not int
@@ -605,8 +685,9 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                     or not isinstance(payload.get("movie_files"), list)
                     or len(payload["movie_files"]) != int(retry)):
                 return {"state": "uncertain"}
-        if (mode not in ("submit", "advance", "retry") and not readonly
-                or type(expires) is not int or not now < expires + (FOLLOW-3600 if readonly and modern else 0)
+        if (mode not in ("submit", "advance", "retry") and not readonly and not review
+                or type(expires) is not int or not review and not now < expires + (FOLLOW-3600 if readonly and modern else 0)
+                or review and (not modern or not submitted <= expires - 3600 <= now)
                 or expires > now + 3660):
             return {"state": "uncertain"}
         binding = [folder, sorted(ids), upgrade, str(wash)]
@@ -617,35 +698,61 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             binding.extend([media, payload["parent"]])
         request = json.dumps(binding, sort_keys=True)
         database = plugin.get_data_path() / "organize.sqlite3"
-        if checking and not database.is_file():
+        if (checking or review) and not database.is_file():
             return {"state": "uncertain"}
         with closing(sqlite3.connect(database, timeout=2)) as db:
-            if checking:
-                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if not {"jobs", "sent", "retired", "rejected", "progress", "failures", "deferred",
-                        "receipt_scope", "source_moves", "media_sizes"} <= tables:
+            # The native move observer can write while the source is being listed.
+            ledger_version = db.execute("PRAGMA data_version").fetchone() if certify else None
+            # A lost reply retries as submit. A sealed ticket can never dispatch again,
+            # but its historical refusal is not permission to release today's reservation.
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            denial = (db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
+                      if "rejected" in tables else None)
+            sealed = bool(denial and denial[1] == "season_mismatch")
+            if sealed and (not certify or mode not in ("submit", "series_check")
+                           or submitted is None or denial[0] != _season_digest(payload)):
+                return {"state": "scope"}
+            recheck = review or sealed
+            if checking or recheck:
+                required = {"jobs", "sent", "retired", "rejected", "progress", "failures", "deferred", "media_sizes"}
+                if (not required <= tables or not {"receipt_scope", "source_moves"} <= tables
+                        or recheck and not {"trace_tasks", "trace_events", "dispatch_facts"} <= tables):
                     return {"state": "uncertain"}
-            _tables(db)
-            if media:
+            if recheck:
+                original = season_origin(db, key, media["tmdb_id"], expires, expires + FOLLOW - 3600, now)
+                if not original:
+                    return {"state": "scope"}
+            else:
+                _tables(db)
+            if media and not recheck:
                 try:
                     journal.start(db, database, payload, mode, expires)
                 except (sqlite3.Error, OSError):
                     pass
-            denial = db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
-            if denial:
+            if denial and not sealed:
                 if denial[0] != sha256(request.encode()).hexdigest():
                     return {"state": "scope"}
                 if payload.get("explain") is True:
                     return dict(state="rejected", reason=denial[1], key=key, media=media)
                 return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
+            if recheck and row:
+                return {"state": "scope"}
             if checking and row:
                 journal.blocked = "previous_plan"
                 readonly = True
+            legacy = False
             if row and row[0] != request:
-                return {"state": "scope"}
+                # A pre-layout plan may be reconciled, never expanded or replayed.
+                if not media or "layout" not in media:
+                    return {"state": "scope"}
+                original = {k: v for k, v in media.items() if k != "layout"}
+                if json.loads(row[0]) != [*binding[:4], original, payload["parent"]]:
+                    return {"state": "scope"}
+                legacy = readonly = True
+            retired = db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()
             if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
-                    or db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
+                    or bool(retired) != sealed):
                 return {"state": "uncertain"}
             root = _folder(host, payload["parent"] if media else folder, upgrade, wash)
             detached = False
@@ -670,7 +777,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 return {"state": "scope"}
             moved = {}
             observed = [] if cms else None
-            receipt = (db, previous(db, key), submitted) if modern else None
+            receipt = (db, previous(db, key), submitted) if modern or recheck else None
             files = known
             movie = media and media["kind"] == "movie"
             if movie and row:
@@ -685,12 +792,15 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         return _mismatch()
                     if review:
                         readonly = True
-            # A frozen movie plan never grows. Follow its exact sources only.
-            refresh = not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
-            listing = {} if movie and refresh else None
+            closed = row and media and not movie and _series_closed(db, key, known)
+            if closed:
+                readonly = True
+            # Frozen plans only follow their original source IDs.
+            refresh = not closed and not legacy and not detached and (not row or not movie and set(ids) != {fid for _, fid in known})
+            listing = {} if media and refresh else None
             if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
-                             (db, key, media) if media else None, journal.selection, listing=listing)
+                             (db, key, media) if media else None, journal.selection, listing=listing, review=recheck)
                 if isinstance(plan, str):
                     if plan == "history_mismatch" or (readonly and confirmation and plan == "missing"):
                         return _mismatch()
@@ -712,8 +822,52 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                  or any(previously_excluded(Path(p)) for p, _ in files))):
                         readonly = True
                         journal.blocked = "filtered"
-            if media and not movie and any(identity.source_conflict(path, media) for path, _ in files):
-                return {"state": "scope"}
+            if media and not movie:
+                from .series import clearly_wrong_season, select
+                eligible = select(files, media)
+                if journal.selection and len(eligible) != len(files):
+                    journal.selection.update(selected=len(eligible),
+                                             excluded=max(0, journal.selection["candidates"] - len(eligible)))
+                # Never shrink a frozen manifest, or turn an old refusal into a dispatch.
+                if (not eligible and not row and not moved and mode in ("submit", "series_check")
+                        and clearly_wrong_season(files, media)
+                        and not any(host.pending(p) or host.history.get_by_src(p, storage="u115") for p, _ in files)):
+                    result = dict(state="scope", reason="season_mismatch", dispatch="not_sent", key=key, media=media)
+                    batch = payload.get("batch")
+                    if not isinstance(batch, dict) or batch.get("count") != 1:
+                        return {"state": "scope"}
+                    previous(db, key)  # Initialize receipt tables for a new ticket without CMS sync.
+                    if (submitted is None or not submitted <= expires - 3600 <= now
+                            or not _closed_release(db, host, payload, listing, files)):
+                        return {"state": "scope"} if certify else result
+                    digest = _season_digest(payload)
+                    origin = sha256(json.dumps([digest, str(wash), listing], sort_keys=True).encode()).hexdigest()
+                    if recheck and origin != original:
+                        return {"state": "scope"}
+                    journal.season_origin = origin
+                    if certify:
+                        with db:
+                            db.execute("BEGIN IMMEDIATE")
+                            if db.execute("PRAGMA data_version").fetchone() != ledger_version:
+                                return {"state": "scope"}
+                            if not sealed:
+                                db.execute("INSERT INTO rejected VALUES(?,?,?)", (key, digest, "season_mismatch"))
+                                db.execute("INSERT INTO retired VALUES(?)", (key,))
+                        result["season_proof"] = _season_digest(payload, review=review)
+                    return result
+                if recheck:
+                    return {"state": "scope"}
+                if not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible)):
+                    return {"state": "scope"}
+                # 1.8.1 could extend open directories, but would never admit
+                # additions from a now mixed listing. Preserve that boundary.
+                if (not _MOVIE_RULES_LOADED < expires - 3600 <= now
+                        and (not row or "layout" not in media)
+                        and any(identity.source_conflict(p, media) for p, _ in files)):
+                    if not row:
+                        return {"state": "scope"}
+                    eligible, readonly = known, True
+                files = eligible
             # Reuse MP reads only within this single observation. A later retry
             # checks again, as do native admission and the post-call proof.
             observed_status = {}

@@ -63,8 +63,12 @@ def _numbering(value):
 
 
 def valid(media):
-    if not isinstance(media, dict) or set(media) - {"numbering"} != {"tmdb_id", "kind", "season", "lane"}:
+    if not isinstance(media, dict) or set(media) - {"numbering", "layout"} != {"tmdb_id", "kind", "season", "lane"}:
         return False
+    if "layout" in media:
+        from .series import valid_layout
+        if media["kind"] != "tv" or "numbering" in media or not valid_layout(media["layout"]):
+            return False
     if "numbering" in media and (media["kind"] != "tv" or media["season"] != 1 or not _numbering(media["numbering"])):
         return False
     match = _LANE.fullmatch(media["lane"]) if isinstance(media["lane"], str) else None
@@ -134,17 +138,27 @@ def dispatch(item, media):
     from app.chain.transfer.facade import TransferChain
     from app.schemas.types import MediaSource, MediaType
     # Use the native identity-aware entry point, never retry by title.
+    from .series import mapped_meta
+    meta = mapped_meta(item.path, media)
     ok, _ = TransferChain().do_transfer(
         fileitem=item, media_source=MediaSource.TMDB, media_id=media["tmdb_id"],
         mtype=MediaType.TV if media["kind"] == "tv" else MediaType.MOVIE,
-        season=media["season"] if media["kind"] == "tv" else None, force=False, background=True)
+        season=media["season"] if media["kind"] == "tv" else None, force=False, background=True,
+        **({"meta": meta} if meta else {}))
     return ok
 
 
-def matches(row, media):
+def matches(row, media, *, source=None):
     from app.schemas.types import MediaSource, MediaType
     kind = MediaType.TV if media["kind"] == "tv" else MediaType.MOVIE
     if kind == MediaType.TV:
+        if source and media.get("layout", {}).get("positions"):
+            from .organize import _span
+            from .series import mapped_span
+            expected = mapped_span(source, media)
+            target = (getattr(row, "dest_fileitem", None) or {}).get("path") or getattr(row, "dest", None)
+            if expected and (not target or _span(row, target) != expected):
+                return False
         seasons = str(getattr(row, "seasons", None) or "")
         dest = getattr(row, "dest_fileitem", None)
         if conflict(seasons, media) or (isinstance(dest, dict) and conflict(dest.get("path") or "", media)):

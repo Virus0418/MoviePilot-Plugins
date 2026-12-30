@@ -99,37 +99,7 @@ class MovieQueueTests(TestCase):
                 None, dict(id=int(mid), title=title, original_title=title,
                            media_type="movie", release_date=year+"-01-01", genre_ids=[],
                            original_language="fr"), None, int(mid))
-            download = h.folders.get_download_dirs.return_value[0]
-            download.media_type = None
-            download.download_type_folder = download.download_category_folder = False
-
-            engine = create_engine("sqlite:///:memory:")
-            scope.callback(engine.dispose)
-            for model in (TransferHistory, TransferPending, TransferExecutionStep):
-                model.__table__.create(engine)
-            factory = sessionmaker(bind=engine)
-            ctx = MagicMock(configuration_provider=None,
-                            transfer_admission_repository=TransactionalTransferAdmissionRepository(factory))
-            ctx.configuration.video_extensions = tuple(settings.RMT_MEDIAEXT)
-            ctx.configuration.subtitle_extensions = tuple(settings.RMT_SUBEXT)
-            ctx.configuration.audio_extensions = tuple(settings.RMT_AUDIOEXT)
-            ctx.configuration.lyrics_extensions = ()
-            ctx.transfer_history_repository.get_by_src.return_value = None
-            ctx.download_history_repository.get_file_by_fullpath.return_value = None
-            ctx.download_history_repository.get_files_by_savepath.return_value = []
-            ctx.download_history_repository.get_by_path.return_value = None
-            ctx.stop_state.is_stopped.return_value = False
-            real = object.__new__(TransferChain)
-            for component, double in (("workflow.DirectoryHelper", h.folders), ("request.StorageChain", h.storage),
-                                      ("workflow.MediaChain", t.chain), ("workflow.StorageChain", h.storage)):
-                scope.enter_context(patch("app.chain.transfer." + component, return_value=double))
-            scope.enter_context(patch.object(TransferChain, "_TransferChain__init"))
-            scope.enter_context(patch.object(TransferChain, "_TransferChain__ensure_lease_heartbeat_owner"))
-            config = scope.enter_context(patch("app.chain.transfer.workflow.get_configured_system_config"))
-            config.return_value.get.return_value = []
-            TransferChain.__init__(real, runtime_context=ctx)
-            h.in_queue.side_effect = ctx.transfer_admission_repository.get_task_id_by_identity
-            t.dispatch.side_effect = real.do_transfer
+            real, factory = native_queue(scope, t)
             result = h.send(movie_files=[])
             if state == "processing":
                 self.assertEqual(result["state"], "sources")
@@ -148,3 +118,38 @@ class MovieQueueTests(TestCase):
             with factory() as db:
                 self.assertEqual((t.dispatch.call_count, db.query(TransferPending).count(),
                                   real._queue.qsize(), len(real.get_queue_tasks())), (int(state == "processing"),)*4)
+
+
+def native_queue(scope, t):
+    h = t.h
+    download = h.folders.get_download_dirs.return_value[0]
+    download.media_type = None
+    download.download_type_folder = download.download_category_folder = False
+    engine = create_engine("sqlite:///:memory:")
+    scope.callback(engine.dispose)
+    for model in (TransferHistory, TransferPending, TransferExecutionStep):
+        model.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+    ctx = MagicMock(configuration_provider=None,
+                    transfer_admission_repository=TransactionalTransferAdmissionRepository(factory))
+    ctx.configuration.video_extensions = tuple(settings.RMT_MEDIAEXT)
+    ctx.configuration.subtitle_extensions = tuple(settings.RMT_SUBEXT)
+    ctx.configuration.audio_extensions = tuple(settings.RMT_AUDIOEXT)
+    ctx.configuration.lyrics_extensions = ()
+    ctx.transfer_history_repository.get_by_src.return_value = None
+    ctx.download_history_repository.get_file_by_fullpath.return_value = None
+    ctx.download_history_repository.get_files_by_savepath.return_value = []
+    ctx.download_history_repository.get_by_path.return_value = None
+    ctx.stop_state.is_stopped.return_value = False
+    real = object.__new__(TransferChain)
+    for component, double in (("workflow.DirectoryHelper", h.folders), ("request.StorageChain", h.storage),
+                              ("workflow.MediaChain", t.chain), ("workflow.StorageChain", h.storage)):
+        scope.enter_context(patch("app.chain.transfer." + component, return_value=double))
+    scope.enter_context(patch.object(TransferChain, "_TransferChain__init"))
+    scope.enter_context(patch.object(TransferChain, "_TransferChain__ensure_lease_heartbeat_owner"))
+    config = scope.enter_context(patch("app.chain.transfer.workflow.get_configured_system_config"))
+    config.return_value.get.return_value = []
+    TransferChain.__init__(real, runtime_context=ctx)
+    h.in_queue.side_effect = ctx.transfer_admission_repository.get_task_id_by_identity
+    t.dispatch.side_effect = real.do_transfer
+    return real, factory

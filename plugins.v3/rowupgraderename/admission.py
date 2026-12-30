@@ -99,7 +99,7 @@ class Selection:
         small = item.size * 20 < peak
         # Check extras before the episode shortcut. A sample can contain
         # exactly the same title and episode as its main feature.
-        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片)(?:$|[ ._\-])', path.stem)
+        clip = re.search(r'(?i)(?:^|[ ._\-])(sample|trailer|ad|ads|advertisement|广告|宣传片|花絮|预告片|预告)(?:$|[ ._\-])', path.stem)
         if clip and not any(_name(clip[1]) in title for title in self.titles):
             return False
         # MP's video planner requires an episode. Preserve bare episode
@@ -176,7 +176,7 @@ def _movie(selection, entries, stats):
     return [[item.path, str(item.fileid)] for item in selected]
 
 
-def select(db, key, media, entries, known, *, stats=None):
+def select(db, key, media, entries, known, *, stats=None, review=False):
     """Retain the size reference even after MP has moved the largest part."""
     if not entries or (media["kind"] == "movie" and known):
         return []
@@ -192,7 +192,7 @@ def select(db, key, media, entries, known, *, stats=None):
             accepted.append(pair)
     if stats is not None:
         stats.update(excluded=stats["candidates"] - len(accepted), selected=len(accepted))
-    if accepted and (not row or peak > row[0]):
+    if not review and accepted and (not row or peak > row[0]):
         with db:
             db.execute('INSERT OR REPLACE INTO media_sizes VALUES (?,?)', (key, peak))
     return accepted

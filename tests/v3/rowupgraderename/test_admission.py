@@ -40,13 +40,13 @@ class AdmissionTests(TestCase):
         self.addCleanup(patch.stop)
         return patch.start()
 
-    def package(self, series=False, upgrade=False, count=1, release="Films"):
+    def package(self, series=False, upgrade=False, count=1, release="Films", season=4):
         h,c = self.h,self.c
         if not upgrade:
             c.cfg.update(source_dir="/wash")
             h.plugin.init_plugin(c.cfg)
         kind = "tv" if series else "movie"
-        season = 4 if series else 0
+        season = season if series else 0
         self.kind = MediaType.TV if series else MediaType.MOVIE
         self.media = dict(kind=kind, tmdb_id="34307", season=season,
                           lane=f"ROW-TMDB-{kind}-34307-S{season}-"+"e"*16)
@@ -55,7 +55,7 @@ class AdmissionTests(TestCase):
                          original_title="Shameless" if series else "The Foreigner",names=[], year=None if series else "2017")
         self.chain.recognize_media.return_value = self.target
         lane=item(c.root.path+"/"+self.media["lane"],"333",kind="dir")
-        self.pack=item(lane.path+("/Shameless.U.S.S04" if series else "/" + release),"444",kind="dir")
+        self.pack=item(lane.path+("/Shameless.U.S.S04" if series and release=="Films" else "/" + release),"444",kind="dir")
         c.lookup.update({p.path:p for p in (lane,self.pack)})
         h.storage.list_files.side_effect=lambda fileitem,recursion: [self.pack] if fileitem==lane else self.visible
         h.payload.update(parent=c.root.fileid,folder="333",ids=["444"],media=self.media,protocol=4,
@@ -70,7 +70,7 @@ class AdmissionTests(TestCase):
                 row.media_id="34307"
                 row.type=self.kind.value
                 if series and row.dest_fileitem["path"].startswith("/library/E"):
-                    row.dest_fileitem["path"]=row.dest_fileitem["path"].replace("/library/E","/library/Show.S04E")
+                    row.dest_fileitem["path"]=row.dest_fileitem["path"].replace("/library/E",f"/library/Show.S{season:02}E")
             return row
         h.records.get_by_src.side_effect=history
 
@@ -778,13 +778,12 @@ class AdmissionTests(TestCase):
         self.h.send()
         self.finish()
 
-    def test_wrong_season_still_blocks_the_entire_submission(self):
+    def test_wrong_season_does_not_block_a_short_submission(self):
         self.package(series=True)
         self.add("Shameless.U.S.S04E01",3000)
         self.add("Shameless.U.S.S03E02",2100,False)
-        self.assertEqual(self.h.send()["state"],"scope")
-        self.dispatch.assert_not_called()
-        self.c.notify.assert_not_called()
+        self.assertEqual(self.h.send()["total"], 1)
+        self.finish()
 
     def test_direct_ids_do_not_reintroduce_ignored_file(self):
         self.package(upgrade=True)

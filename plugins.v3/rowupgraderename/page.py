@@ -22,6 +22,7 @@ _REASONS = {
     "no_submission": "未发起整理", "mp_unavailable": "无法确认 MP 执行结果",
     "history_match": "已核实对应来源和作品的整理记录", "history_failed": "MP 已记录整理失败",
     "history_mismatch": "整理记录与来源、作品或目标不符，待核对",
+    "season_mismatch": "明确错季，不继续整理",
     "await_history": "等待对应的整理记录", "scope": "来源不符", "directory": "目录无法核对",
     "uncertain": "票据已过期或记录不完整", "rejected": "已有拒绝记录",
 }
