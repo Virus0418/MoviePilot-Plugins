@@ -703,39 +703,40 @@ def _handoff(plugin, payload, version, wash, cms, journal):
         with closing(sqlite3.connect(database, timeout=2)) as db:
             # The native move observer can write while the source is being listed.
             ledger_version = db.execute("PRAGMA data_version").fetchone() if certify else None
-            if checking or review:
-                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            # A lost reply retries as submit. A sealed ticket can never dispatch again,
+            # but its historical refusal is not permission to release today's reservation.
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            denial = (db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
+                      if "rejected" in tables else None)
+            sealed = bool(denial and denial[1] == "season_mismatch")
+            if sealed and (not certify or mode not in ("submit", "series_check")
+                           or submitted is None or denial[0] != _season_digest(payload)):
+                return {"state": "scope"}
+            recheck = review or sealed
+            if checking or recheck:
                 required = {"jobs", "sent", "retired", "rejected", "progress", "failures", "deferred", "media_sizes"}
                 if (not required <= tables or not {"receipt_scope", "source_moves"} <= tables
-                        or review and not {"trace_tasks", "trace_events", "dispatch_facts"} <= tables):
+                        or recheck and not {"trace_tasks", "trace_events", "dispatch_facts"} <= tables):
                     return {"state": "uncertain"}
-            if review:
+            if recheck:
                 original = season_origin(db, key, media["tmdb_id"], expires, expires + FOLLOW - 3600, now)
                 if not original:
                     return {"state": "scope"}
             else:
                 _tables(db)
-            denial = db.execute("SELECT digest,reason FROM rejected WHERE id=?", (key,)).fetchone()
-            sealed = denial and denial[1] == "season_mismatch"
-            if media and not review and not sealed:
+            if media and not recheck:
                 try:
                     journal.start(db, database, payload, mode, expires)
                 except (sqlite3.Error, OSError):
                     pass
-            if sealed:
-                if not certify or mode not in ("submit", "series_check") or denial[0] != _season_digest(payload):
-                    return {"state": "scope"}
-                if not review:
-                    return dict(state="scope", reason=denial[1], dispatch="not_sent", key=key,
-                                media=media, season_proof=denial[0])
-            elif denial:
+            if denial and not sealed:
                 if denial[0] != sha256(request.encode()).hexdigest():
                     return {"state": "scope"}
                 if payload.get("explain") is True:
                     return dict(state="rejected", reason=denial[1], key=key, media=media)
                 return {"state": "missing"}
             row = db.execute("SELECT request,files,created FROM jobs WHERE id=?", (key,)).fetchone()
-            if review and row:
+            if recheck and row:
                 return {"state": "scope"}
             if checking and row:
                 journal.blocked = "previous_plan"
@@ -749,8 +750,9 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 if json.loads(row[0]) != [*binding[:4], original, payload["parent"]]:
                     return {"state": "scope"}
                 legacy = readonly = True
+            retired = db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()
             if ((not row and mode == "advance") or (row and now >= row[2] + (FOLLOW if readonly else 3600))
-                    or not sealed and db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()):
+                    or bool(retired) != sealed):
                 return {"state": "uncertain"}
             root = _folder(host, payload["parent"] if media else folder, upgrade, wash)
             detached = False
@@ -775,7 +777,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                 return {"state": "scope"}
             moved = {}
             observed = [] if cms else None
-            receipt = (db, previous(db, key), submitted) if modern else None
+            receipt = (db, previous(db, key), submitted) if modern or recheck else None
             files = known
             movie = media and media["kind"] == "movie"
             if movie and row:
@@ -798,7 +800,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
             listing = {} if media and refresh else None
             if refresh:
                 plan = _plan(host, root, set(ids), upgrade, wash, known, observed, receipt,
-                             (db, key, media) if media else None, journal.selection, listing=listing, review=mode == "series_check")
+                             (db, key, media) if media else None, journal.selection, listing=listing, review=recheck)
                 if isinstance(plan, str):
                     if plan == "history_mismatch" or (readonly and confirmation and plan == "missing"):
                         return _mismatch()
@@ -840,7 +842,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         return {"state": "scope"} if certify else result
                     digest = _season_digest(payload)
                     origin = sha256(json.dumps([digest, str(wash), listing], sort_keys=True).encode()).hexdigest()
-                    if review and origin != original:
+                    if recheck and origin != original:
                         return {"state": "scope"}
                     journal.season_origin = origin
                     if certify:
@@ -853,7 +855,7 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                                 db.execute("INSERT INTO retired VALUES(?)", (key,))
                         result["season_proof"] = _season_digest(payload, review=review)
                     return result
-                if review:
+                if recheck:
                     return {"state": "scope"}
                 if not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible)):
                     return {"state": "scope"}

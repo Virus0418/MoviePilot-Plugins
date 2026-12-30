@@ -342,9 +342,68 @@ class SeriesTests(TestCase):
             self.assertEqual(len(reply["season_proof"]), 64, reply)
             t.c.restart()
             t.add("Show.S01E02", 500, False)
-            self.assertEqual(self.h.send(), reply)
+            self.assertNotIn("season_proof", self.h.send())
             self.assertNotIn("season_proof", self.h.send(batch={**batch, "bytes": 2000}))
             self.assertEqual(self.h.send(mode="advance")["state"], "scope")
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
+    def test_lost_submit_reply_rechecks_the_sealed_source_without_readmission(self):
+        t = self.t
+        video = t.add("Show.S04E01", 500, False)
+        self.h.payload.update(season_review=True)
+        self.h.payload["batch"].update(bytes=500)
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False):
+            first = self.h.send()
+            self.assertIn("season_proof", first)
+            t.c.restart()
+            self.assertEqual(self.h.send(), first)
+            t.queued.add(video.path)
+            self.assertNotIn("season_proof", self.h.send())
+            t.queued.clear()
+            fid = video.fileid
+            video.fileid = "998"
+            self.assertNotIn("season_proof", self.h.send())
+            video.fileid = fid
+            t.visible.clear()
+            t.add("Show.S02E01", 500, False)
+            self.assertNotIn("season_proof", self.h.send())
+            t.visible[:] = [video]
+            self.assertEqual(self.h.send(), first)
+            t.c.succeed([video])
+            self.assertNotIn("season_proof", self.h.send())
+        with closing(sqlite3.connect(self.h.plugin.get_data_path() / "organize.sqlite3")) as db:
+            for table, expected in (("retired", 1), ("rejected", 1), ("trace_events", 1),
+                                    ("sent", 0), ("jobs", 0), ("dispatch_facts", 0)):
+                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], expected, table)
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
+    def test_lost_submit_reply_requires_original_evidence_before_table_creation(self):
+        t = self.t
+        video = t.add("Show.S04E01", 500, False)
+        self.h.payload.update(season_review=True)
+        self.h.payload["batch"].update(bytes=500)
+        with mock.patch("app.plugins.rowupgraderename.organize.Host.active_under", return_value=False):
+            first = self.h.send()
+            self.assertIn("season_proof", first)
+            path = self.h.plugin.get_data_path() / "organize.sqlite3"
+            with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(":memory:")) as snapshot:
+                db.backup(snapshot)
+                for mutation in ("DROP TABLE receipt_scope", "DROP TABLE source_moves", "DROP TABLE dispatch_facts",
+                                 "DELETE FROM retired", "DELETE FROM trace_events",
+                                 "UPDATE trace_events SET body=json_remove(body,'$.season_origin')",
+                                 "INSERT INTO trace_events(trace,at,stage,body) SELECT trace,at,'dispatch',body FROM trace_events"):
+                    with self.subTest(mutation=mutation):
+                        with db:
+                            db.execute(mutation)
+                        original = list(db.iterdump())
+                        self.assertNotIn("season_proof", self.h.send())
+                        self.assertEqual(list(db.iterdump()), original)
+                        snapshot.backup(db)
+                with db:
+                    db.execute("INSERT INTO source_moves VALUES(?,?,?,?)", (t.pack.fileid, video.fileid, video.path, t.f.now))
+                self.assertNotIn("season_proof", self.h.send())
         t.dispatch.assert_not_called()
         t.c.notify.assert_not_called()
 
