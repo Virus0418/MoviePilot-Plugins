@@ -132,7 +132,8 @@ class Journal:
                 events.append(event)
 
             state = reply["state"]
-            if self.selection:
+            wrong_season = state == "scope" and reply.get("reason") == "season_mismatch"
+            if self.selection and not wrong_season:
                 if self.selection.get("ambiguous"):
                     emit("selection", "ambiguous", "multiple_features")
                 elif counts["selected"]:
@@ -161,7 +162,7 @@ class Journal:
             elif state in ("done", "failed"):
                 emit("history", state, "history_match" if state == "done" else "history_failed")
             elif state in ("scope", "directory", "uncertain", "rejected"):
-                emit("selection", "blocked", state)
+                emit("selection", "blocked", "season_mismatch" if wrong_season else state)
             elif state != "sources":
                 status = reply.get("dispatch")
                 if status in ("accepted", "pending", "unknown", "declined", "not_sent"):

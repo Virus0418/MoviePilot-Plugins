@@ -753,12 +753,16 @@ def _handoff(plugin, payload, version, wash, cms, journal):
                         readonly = True
                         journal.blocked = "filtered"
             if media and not movie:
-                from .series import select
+                from .series import clearly_wrong_season, select
                 eligible = select(files, media)
                 if journal.selection and len(eligible) != len(files):
                     journal.selection.update(selected=len(eligible),
                                              excluded=max(0, journal.selection["candidates"] - len(eligible)))
                 # Never shrink a frozen manifest, or turn an old refusal into a dispatch.
+                if (not eligible and not row and not moved and mode == "submit"
+                        and clearly_wrong_season(files, media)
+                        and not any(host.pending(p) or host.history.get_by_src(p, storage="u115") for p, _ in files)):
+                    return dict(state="scope", reason="season_mismatch", dispatch="not_sent", key=key, media=media)
                 if not eligible or not set(map(tuple, known)) <= set(map(tuple, eligible)):
                     return {"state": "scope"}
                 # 1.8.1 could extend open directories, but would never admit

@@ -32,11 +32,13 @@ def _labels(part):
     return labels
 
 
+def _supplement(parts):
+    return any(re.fullmatch(r"(?i)extras?|samples?|trailers?|花絮|预告片?|广告", p) for p in parts[:-1])
+
+
 def _source(path, media):
     parts = identity._parts(path)
-    if not parts or identity.lane(Path(*parts)):
-        return None
-    if any(re.fullmatch(r"(?i)extras?|samples?|trailers?|花絮|预告片?|广告", p) for p in parts[:-1]):
+    if not parts or identity.lane(Path(*parts)) or _supplement(parts):
         return None
     labels = [_labels(part) for part in parts]
     seasons = set().union(*(s for s in labels if len(s) == 1))
@@ -78,6 +80,29 @@ def _source(path, media):
     if season is not None or packages:
         return None
     return "bare", first, last
+
+
+def clearly_wrong_season(files, media):
+    """Explain only an entirely wrong release. Never infer a reason from scope alone."""
+    if not files or "numbering" in media:
+        return False
+    allowed = {media["season"], *(s for s, _ in media.get("layout", {}).get("positions", []))}
+    for path, _ in files:
+        parts = identity._parts(path)
+        if not parts or identity.lane(Path(*parts)) or _supplement(parts):
+            return False
+        leaf = _labels(parts[-1])
+        parents = set().union(*(_labels(part) for part in parts[:-1]))
+        # A target-season folder cannot override an explicit filename. Two
+        # different non-target seasons in the same path are inconclusive.
+        labels = leaf or parents
+        if (len(labels) != 1 or labels & allowed or parents - labels - {media["season"]}
+                or len(parents) > 1):
+            return False
+        for meta in (MetaInfo(title=Path(path).stem), MetaInfoPath(Path("/", *parts), force_video=True)):
+            if meta.media_source == MediaSource.TMDB and meta.media_id and str(meta.media_id) != media["tmdb_id"]:
+                return False
+    return True
 
 
 def select(files, media):

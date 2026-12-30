@@ -209,6 +209,7 @@ class SeriesTests(TestCase):
         for n in range(9, 13):
             self.t.add(f"E{n:02}", 500)
         self.assertEqual(self.h.send()["state"], "scope")
+        self.assertNotIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
         self.t.dispatch.assert_not_called()
 
     def test_mapped_and_local_target_collision_stops_before_first_call(self):
@@ -246,3 +247,42 @@ class SeriesTests(TestCase):
             self.assertEqual((reply["state"], reply["total"]), ("done", 1))
         t.dispatch.assert_called_once()
         t.c.notify.assert_called_once()
+
+    def test_wrong_season_message_requires_all_files_and_no_submission(self):
+        t = self.t
+        t.package(series=True, season=1, count=3, release="绝望写手.S01")
+        for n in range(1, 4):
+            t.add(f"绝望写手.S04E{n:02}", 500, False)
+        reply = self.h.send(diagnostics=True)
+        self.assertEqual((reply["state"], reply["dispatch"], reply["reason"]),
+                         ("scope", "not_sent", "season_mismatch"))
+        self.assertEqual((reply["key"], reply["media"]), (self.h.payload["key"], t.media))
+        self.assertEqual(reply["diagnostics"][-1]["reason"], "season_mismatch")
+        self.assertIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
+        t.dispatch.assert_not_called()
+        t.c.notify.assert_not_called()
+
+    def test_scope_conflicts_and_partial_selection_have_no_season_message(self):
+        t = self.t
+        a = t.add("Show.S04E01", 500, False)
+        b = t.add("Show.S04E02", 500, False)
+        for attribute in ("path", "fileid"):
+            with mock.patch.object(b, attribute, getattr(a, attribute)):
+                self.assertEqual(self.h.send()["state"], "scope")
+                self.assertNotIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
+        t.add("Show.S04E03.[tmdbid=99999]", 500, False)
+        self.assertEqual(self.h.send()["state"], "scope")
+        t.dispatch.assert_not_called()
+        self.assertIn("来源不符", str(self.h.plugin.get_page()))
+        t.add("Show.S02E01", 500)
+        self.assertEqual(self.h.send()["total"], 1)
+        t.dispatch.assert_called_once()
+        self.assertNotIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
+
+
+    def test_existing_queue_is_not_an_unsubmitted_season_refusal(self):
+        video = self.t.add("Show.S04E01", 500, False)
+        self.t.queued.add(video.path)
+        self.assertEqual(self.h.send()["state"], "scope")
+        self.assertNotIn("明确错季，不继续整理", str(self.h.plugin.get_page()))
+        self.t.dispatch.assert_not_called()
