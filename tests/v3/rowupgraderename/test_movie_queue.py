@@ -18,6 +18,25 @@ from app.db.models.transferpending import TransferPending
 
 
 class MovieQueueTests(TestCase):
+    def test_number_in_release_title_keeps_the_only_feature(self):
+        title = "三国第一部：争洛阳"
+        release = "【更多高清影视请访问 www.1BT9.com】 " + title + "[杜比视界版本][高码版][国语配音+中文字幕]"
+        tags = ".2026.2160p.HQ.WEB-DL.H265.DV.DTS5.1-DreamHD"
+        for parent in (release, release.replace(" www.1BT9.com", "")):
+            for label in (parent, parent.replace("第一部", "")):
+                self.check_queue("Three.Kingdoms.The.Beginning" + tags + ".mkv", "processing",
+                                 parent=label + tags, mid="1671541", title=title, size=19_870_000_000)
+
+    def test_release_title_does_not_hide_other_segment_evidence(self):
+        title = "远航第二部:归途"
+        name = "Voyage.2026.2160p.mkv"
+        self.check_queue(name, "processing", parent=title)
+        for parent in ("第二部", "第二部：归途", "远航第二部", "远航.第二部.2026", "远航.2026.正片第二部：归途",
+                       title + ".Part.II", "Disc.1." + title, title + "下集", title + ".第一段"):
+            self.check_queue(name, "missing", parent=parent)
+        for leaf in ("Voyage.Part.1", "Voyage.CD1", "远航第二部", title, "Voyage.Sample", "广告", "花絮"):
+            self.check_queue(leaf + ".mkv", "missing", parent=title)
+
     def test_original_releases_reach_the_native_queue_without_english_aliases(self):
         for mid, title, year, name in (
             ("346646", "老手", "2015", "Veteran.2015.KOREAN.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-RARBG.mkv"),

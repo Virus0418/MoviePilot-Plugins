@@ -33,6 +33,20 @@ class ManualMovie(TestCase):
         return dict(mode="manual_submit", size=result["size"], stamp=result["stamp"], movie_files=self.files,
                     until=int(time()) + 25, grant="a"*32)
 
+    def test_numbered_release_requires_the_same_single_feature_on_click(self):
+        self.t.package(release="远航第二部：归途")
+        self.t.visible.clear()
+        self.video = self.t.add("Voyage.2026", 19_870_000_000)
+        self.files = [[self.video.fileid, self.t.pack.name + "/" + self.video.name]]
+        click = self.offer()
+        self.t.add("Voyage.Part.2", 300_000_000, False)
+        self.assertEqual(self.send(**click)["state"], "missing")
+        self.t.dispatch.assert_not_called()
+        self.t.visible.pop()
+        self.assertEqual(self.send(**click)["dispatch"], "accepted")
+        self.assertNotIn("dispatch", self.send(**click))
+        self.t.dispatch.assert_called_once()
+
     def test_supplements_are_not_offered_for_manual_submission(self):
         for label in ("Film.2016.Sample.x264", "Film.Official.Trailer.English.1080p", "Movie.Promo.H264",
                       "电影.广告.请勿删除", "Movie.Teaser.Japanese", "Film.2019.Preview.Exclusive"):

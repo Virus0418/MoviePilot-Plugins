@@ -249,6 +249,54 @@ class AdmissionTests(TestCase):
         self.assertEqual(self.h.send()["total"], 1)
         self.finish()
 
+    def test_numbered_title_still_requires_complete_unambiguous_contents(self):
+        self.package(release="【发布 www.example.invalid】远航第二部：归途")
+        for i, size in enumerate((1_340_000, 1_220_000, 1_370_000)):
+            image = item(self.pack.path + f"/推广{i}.png", str(901+i))
+            image.size = size
+            self.visible.append(image)
+        film = self.add("Voyage.2026", 19_870_000_000)
+        total = sum(v.size for v in self.visible)
+        batch = dict(self.h.payload["batch"], bytes=total)
+        self.assertEqual(self.h.send(movie_files=[], batch=batch)["movie_files"],
+                         [[film.fileid, self.pack.name + "/" + film.name]])
+        self.assertEqual(self.h.send(movie_files=[], batch=dict(batch, bytes=total+1))["state"], "missing")
+        with mock.patch("app.plugins.rowupgraderename.admission.exclusions", return_value=[r"www\.example"]):
+            self.assertEqual(self.h.send(movie_files=[])["state"], "missing")
+        film.size = 149_999_999
+        self.assertEqual(self.h.send(movie_files=[])["state"], "missing")
+        film.size = 19_870_000_000
+        for rival, size in (("Voyage.1080p", 300_000_000), ("Other", 20_000_000), ("Voyage.第二部", 20_000_000),
+                            ("Voyage.Part.2", 20_000_000), ("Voyage.CD2", 8_000_000_000)):
+            self.add(rival, size, False)
+            self.assertEqual(self.h.send(movie_files=[])["state"], "missing")
+            self.visible.pop()
+        self.dispatch.assert_not_called()
+
+    def test_numbered_title_does_not_clear_a_segment_subdirectory(self):
+        self.package(release="远航第二部：归途")
+        folder = item(self.pack.path + "/第一部", "888", kind="dir")
+        video = item(folder.path + "/Voyage.2026.mkv", "889")
+        video.size = 19_870_000_000
+        lane = self.c.lookup[str(Path(self.pack.path).parent)]
+        children = {lane.path: [self.pack], self.pack.path: [folder], folder.path: [video]}
+        self.h.storage.list_files.side_effect = lambda fileitem, recursion: children[fileitem.path]
+        self.assertEqual(self.h.send(movie_files=[])["state"], "missing")
+        self.dispatch.assert_not_called()
+
+    def test_numbered_release_before_load_cannot_be_replayed(self):
+        self.package(release="远航第二部：归途")
+        video = self.add("Voyage.2026", 19_870_000_000)
+        now = self.f.now
+        self.h.payload.update(submitted=now-300, expires=now+3400, retry_since=now-180)
+        files = [[video.fileid, self.pack.name + "/" + video.name]]
+        for mode, confirmed in (("submit", []), ("submit", files), ("retry", files), ("observe", [])):
+            reply = self.h.send(mode=mode, movie_files=confirmed)
+            self.assertEqual(reply.get("dispatch"), "not_sent")
+            self.assertNotIn("retryable", reply)
+            self.assertNotIn("movie_files", reply)
+        self.dispatch.assert_not_called()
+
     def test_same_release_with_different_contents(self):
         self.package(upgrade=True, release="【发布 www.new-site.invalid】Film[含花絮]")
         for i in range(3):

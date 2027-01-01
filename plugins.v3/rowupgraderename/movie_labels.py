@@ -22,8 +22,10 @@ _LEGACY_EXTRA = re.compile(
 
 # Scan the whole label, including text after a valid technical tag. Numbered
 # discs are not capacity labels (BD50/BD100) or channel counts (TrueHD.7.1).
+_ORDINAL = r"第[一二三四五六七八九十0-9]+"
+_TITLE_VOLUME = re.compile(rf"(?<=[\u4e00-\u9fff]){_ORDINAL}部(?=\s*:\s*[\u4e00-\u9fff])")
 _SEGMENT = re.compile(
-    r"续集|續集|续作|續作|第[一二三四五六七八九十0-9]+[季集话部]"
+    rf"续集|續集|续作|續作|{_ORDINAL}[季集话部]"
     r"|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*\d{1,3}(?:[ ._-]*e\d+)?|ep?\d+)(?!\d)"
     rf"|(?<![a-z0-9])(?:{_CLIP})\d+(?![a-z0-9])"
     r"|(?<![a-z0-9])(?:(?:dis[ck]|cd|dvd|part|pt|chapter|vol(?:ume)?|segment|split|side)"
@@ -78,17 +80,24 @@ def _has_subject(label):
 def previously_excluded(path):
     # Check the former rules only for tickets that might predate this plugin.
     stem = normalize("NFKC", re.sub(r"[ ._-]cd[12]$", "", path.stem, flags=re.I))
-    return (_LEGACY_EXTRA.search(stem.casefold()) or re.fullmatch(r"\d{3,4}p|[48]k|u?hd", stem, re.I)
+    return (_TITLE_VOLUME.search(normalize("NFKC", path.parent.name))
+            or _LEGACY_EXTRA.search(stem.casefold()) or re.fullmatch(r"\d{3,4}p|[48]k|u?hd", stem, re.I)
             or not _has_subject(_label(stem)))
 
 
-def role(path, lane, *, sized):
+def role(path, lane, *, sized, single=False):
     parts = path.parts
     if parts.count(lane) != 1:
         return "unknown"
-    for label in parts[parts.index(lane) + 1:-1]:
+    parents = parts[parts.index(lane) + 1:-1]
+    for label in parents:
         text = normalize("NFKC", label).casefold()
-        if _SEGMENT.search(text):
+        segment = _SEGMENT.search(text)
+        # A title ordinal can explain only one marker, before any release tags.
+        if segment and not (single and sized and len(parents) == 1
+                            and _TITLE_VOLUME.match(text, segment.start())
+                            and not _RELEASE.search(text, 0, segment.start())
+                            and not _SEGMENT.search(text, segment.end())):
             return "unknown"
         if _EXTRA_DIR.match(text):
             return "extra"
