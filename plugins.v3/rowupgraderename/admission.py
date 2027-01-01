@@ -137,7 +137,7 @@ def _movie(selection, entries, stats):
         size = item.size
         if size is not None and 0 < size < 1024:
             continue  # A sub-KiB placeholder cannot carry a feature.
-        role = movie_labels.role(path, selection.media["lane"], sized=size is not None)
+        role = movie_labels.role(path, selection.media["lane"], sized=size is not None, single=len(entries) == 1)
         if role == "extra" and size is not None:
             if size >= _FEATURE_BYTES:
                 largest_extra = max(largest_extra, size)
